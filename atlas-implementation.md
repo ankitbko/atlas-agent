@@ -263,3 +263,23 @@ nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
   Konva elements). New tests: `tests/ws_roundtrip.mjs`, `tests/ws_phase2_assets.mjs`.
 - **Phase 2 verified live** (PASS): faction add → synthetic asset run + ASSET activity + sigil pending→ready (452-byte SVG) against the running agent.
 - **Next:** Phase 3 (interactivity + frontend tools + HITL).
+- **Phase 3 — DONE** (server imports + web build clean): UI frontend tools (`focus_entity`,
+  `zoom_to_city`, `play_event_animation`) emit AG-UI tool calls the browser executes;
+  **`request_world_approval`** model-driven HITL that forwards an approval card and AWAITS the
+  decision via the pending-Futures registry. **Critical concurrency fix:** turns now run as
+  background tasks (`turn_lock`-serialized) so the WS receive loop stays free to read the inbound
+  HITL `tool_result` (otherwise: deadlock). Frontend: tool-call accumulation in the hook,
+  `ApprovalCard` (approve / edit `editedArgs` / deny), drag-faction-onto-faction → war,
+  "Expand this city" button, animation toast. Middleware requirement satisfied by design (UI/state
+  tool calls never enter narration, which only accumulates TEXT_MESSAGE_CHUNK). Skill updated to
+  drive HITL + UI tools. New test: `tests/ws_phase3_hitl.mjs` (verifies no deadlock).
+- **Next:** Phase 4 (NPC personas) / Phase 5 (interrupts + branching).
+- **Phase 4 — DONE** (server imports + web build clean): NPC persona mode (design D6). Server:
+  `persona.py` (enter/exit persona, persona-aware turn wrapping with reveal-write-back
+  instructions), `begin_npc_dialogue`/`end_npc_dialogue` as both control frames AND model tools,
+  turn runner switches between worldbuilder digest and persona wrap, emits `run_kind=npc` so the
+  client routes the reply; `skills/npc_actor/SKILL.md`. Frontend: `NpcChat` side panel (chat
+  bubbles, markdown, streaming), "🎭 Talk" buttons on ruler + NPCs in the dossier, hook tracks
+  `npcDialogue`/`npcMessages`/`npcStreaming` and routes NPC-run text into the transcript. New
+  test: `tests/ws_phase4_npc.mjs`. Also added markdown rendering for narration (react-markdown).
+- **Next:** Phase 5 (interrupts + branching) / Phase 6 (export + deploy).

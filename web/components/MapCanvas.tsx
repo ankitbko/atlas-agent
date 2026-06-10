@@ -9,6 +9,18 @@
 import { useMemo, useState } from "react";
 import { Stage, Layer, Rect, Circle, Text, Group } from "react-konva";
 import { biomeColor } from "@/lib/biomes";
+import { toText } from "@/lib/worldTypes";
+
+// Map a city's status to a small badge color + whether it's a "distress" state worth a glow.
+function statusStyle(status?: string): { color: string; distress: boolean; label: string } {
+  const s = (status ?? "").toLowerCase();
+  if (!s) return { color: "#94a3b8", distress: false, label: "" };
+  if (/(ruin|razed|destroyed|fallen|sacked|burning|lost)/.test(s)) return { color: "#7f1d1d", distress: true, label: s };
+  if (/(siege|besieged|blockad|war|raid|attack|under)/.test(s)) return { color: "#dc2626", distress: true, label: s };
+  if (/(defiant|militant|tense|watchful|strained|unrest|rebel)/.test(s)) return { color: "#d97706", distress: false, label: s };
+  if (/(thriv|prosper|peace|flourish|safe|secure)/.test(s)) return { color: "#16a34a", distress: false, label: s };
+  return { color: "#0891b2", distress: false, label: s };
+}
 
 type Tile = { x: number; y: number; biome?: string; region?: string; landmark?: string };
 type City = {
@@ -18,6 +30,7 @@ type City = {
   x?: number;
   y?: number;
   status?: string;
+  factionId?: string;
 };
 
 export interface MapCanvasProps {
@@ -26,6 +39,8 @@ export interface MapCanvasProps {
   tiles: Tile[];
   cities: City[];
   pixelSize?: number;
+  cityColor?: (c: City) => string; // ring color by controlling faction
+  onCityClick?: (id: string) => void;
 }
 
 function cityXY(c: City): { x: number; y: number } | null {
@@ -34,7 +49,15 @@ function cityXY(c: City): { x: number; y: number } | null {
   return null;
 }
 
-export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46 }: MapCanvasProps) {
+export default function MapCanvas({
+  width,
+  height,
+  tiles,
+  cities,
+  pixelSize = 46,
+  cityColor,
+  onCityClick,
+}: MapCanvasProps) {
   const [hover, setHover] = useState<string | null>(null);
 
   const gridW = Math.max(width, ...tiles.map((t) => t.x + 1), 1);
@@ -49,7 +72,7 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
     [tiles]
   );
   const citiesSig = useMemo(
-    () => cities.map((c) => `${c.id ?? ""}:${c.name ?? ""}:${c.status ?? ""}`).join("|"),
+    () => cities.map((c) => `${c.id ?? ""}:${c.name ?? ""}:${c.status ?? ""}:${c.factionId ?? ""}`).join("|"),
     [cities]
   );
 
@@ -85,20 +108,67 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
         if (!xy) return null;
         const cx = xy.x * pixelSize + pixelSize / 2;
         const cy = xy.y * pixelSize + pixelSize / 2;
+        const ring = cityColor ? cityColor(c) : "#0f172a";
+        const faction = c.factionId ? ` · ${c.factionId}` : "";
+        const st = statusStyle(c.status);
         return (
           <Group
             key={`c-${c.id ?? i}`}
-            onMouseEnter={() => setHover(`${c.name ?? "city"}${c.status ? " — " + c.status : ""}`)}
+            onClick={() => c.id && onCityClick?.(c.id)}
+            onTap={() => c.id && onCityClick?.(c.id)}
+            onMouseEnter={() =>
+              setHover(`${toText(c.name) || "city"}${c.status ? " — " + toText(c.status) : ""}${faction}`)
+            }
             onMouseLeave={() => setHover(null)}
           >
-            <Circle x={cx} y={cy} radius={pixelSize * 0.22} fill="#fff" stroke="#0f172a" strokeWidth={2} perfectDrawEnabled={false} />
-            <Circle x={cx} y={cy} radius={pixelSize * 0.1} fill="#0f172a" perfectDrawEnabled={false} />
+            {/* distress indicator (war / siege / ruin): bold red dashed halo + war icon, on a
+                white backing ring so it reads clearly on any biome. */}
+            {st.distress && (
+              <>
+                <Circle x={cx} y={cy} radius={pixelSize * 0.33} stroke="#fff" strokeWidth={7} perfectDrawEnabled={false} />
+                <Circle
+                  x={cx}
+                  y={cy}
+                  radius={pixelSize * 0.33}
+                  stroke={st.color}
+                  strokeWidth={4}
+                  dash={[6, 4]}
+                  perfectDrawEnabled={false}
+                />
+                <Text
+                  x={cx - pixelSize * 0.5}
+                  y={cy - pixelSize * 0.66}
+                  width={pixelSize}
+                  align="center"
+                  text="⚔"
+                  fontSize={pixelSize * 0.36}
+                  perfectDrawEnabled={false}
+                />
+              </>
+            )}
+            {/* white halo so the colored ring reads on any biome */}
+            <Circle x={cx} y={cy} radius={pixelSize * 0.26} fill="#fff" perfectDrawEnabled={false} />
+            {/* faction-colored ring */}
+            <Circle x={cx} y={cy} radius={pixelSize * 0.22} fill="#fff" stroke={ring} strokeWidth={3} perfectDrawEnabled={false} />
+            <Circle x={cx} y={cy} radius={pixelSize * 0.1} fill={ring} perfectDrawEnabled={false} />
+            {/* status badge dot (top-right of marker) */}
+            {c.status && (
+              <Circle
+                x={cx + pixelSize * 0.18}
+                y={cy - pixelSize * 0.18}
+                radius={pixelSize * 0.08}
+                fill={st.color}
+                stroke="#fff"
+                strokeWidth={1.5}
+                perfectDrawEnabled={false}
+              />
+            )}
             <Text
               x={cx - pixelSize}
-              y={cy + pixelSize * 0.28}
+              y={cy + pixelSize * 0.3}
               width={pixelSize * 2}
               align="center"
-              text={c.name ?? ""}
+              text={toText(c.name)}
               fontSize={11}
               fontStyle="bold"
               fill="#0f172a"
@@ -107,7 +177,7 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
         );
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [citiesSig, pixelSize]
+    [citiesSig, pixelSize, cityColor, onCityClick]
   );
 
   if (!tiles.length) {

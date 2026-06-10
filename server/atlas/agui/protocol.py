@@ -21,6 +21,7 @@ from . import events
 from .translate import Translator
 from ..assets import maybe_render_sigils
 from ..digest import wrap_turn_input
+from .. import persona
 from ..runtime import Connection, runtime
 from ..session import ensure_session
 from ..world_store import WorldStore
@@ -64,9 +65,22 @@ async def _dispatch(frame: dict, conn: Connection) -> None:
     if kind == "hello":
         await _on_hello(frame, conn)
     elif kind == "input":
-        await _run_turn(frame.get("text", ""), conn)
+        # Run the turn as a background task so the receive loop stays free to read inbound
+        # frames (e.g. a HITL tool_result) while the turn is in flight. Serialize via a lock so
+        # only one turn runs at a time (single-player).
+        conn.turn_tasks.append(asyncio.create_task(_run_turn(frame.get("text", ""), conn)))
     elif kind == "tool_result":
         conn.pending.resolve(frame.get("toolCallId", ""), frame.get("result"))
+    elif kind == "begin_npc_dialogue":
+        npc = persona.begin(frame.get("npcId", ""))
+        conn.emit(events.custom("npc_dialogue", {
+            "active": npc is not None,
+            "npcId": npc.get("id") if npc else frame.get("npcId"),
+            "npcName": npc.get("name") if npc else None,
+        }))
+    elif kind == "end_npc_dialogue":
+        persona.end()
+        conn.emit(events.custom("npc_dialogue", {"active": False}))
     elif kind == "resume":
         logger.info("resume frame received (Phase 5 not yet implemented)")
     else:
@@ -101,35 +115,49 @@ async def _run_turn(text: str, conn: Connection) -> None:
     if runtime.session is None or not text.strip():
         return
 
-    run_id = events.new_id("run")
-    thread_id = runtime.world_id or "world"
-    conn.emit(events.run_started(thread_id, run_id))
+    # Serialize turns (single-player): one turn at a time, even if inputs arrive back-to-back.
+    async with conn.turn_lock:
+        run_id = events.new_id("run")
+        thread_id = runtime.world_id or "world"
+        active_persona = runtime.persona
+        # Tell the client whether this run is the NPC speaking, so it can route the response.
+        conn.emit(events.run_started(thread_id, run_id))
+        if active_persona is not None:
+            conn.emit(events.custom("run_kind", {
+                "runId": run_id, "kind": "npc",
+                "npcId": active_persona.get("id"), "npcName": active_persona.get("name"),
+            }))
 
-    translator = Translator(conn.emit)
-    idle = asyncio.Event()
+        translator = Translator(conn.emit)
+        idle = asyncio.Event()
 
-    def on_event(event) -> None:
-        t = getattr(event, "type", None)
-        if SessionEventType is not None and t == SessionEventType.SESSION_IDLE:
-            idle.set()
-        elif SessionEventType is not None and t == SessionEventType.SESSION_ERROR:
-            message = getattr(getattr(event, "data", None), "message", "session error")
-            conn.emit(events.run_error(str(message)))
-            idle.set()
-        else:
-            translator.handle(event)
+        def on_event(event) -> None:
+            t = getattr(event, "type", None)
+            if SessionEventType is not None and t == SessionEventType.SESSION_IDLE:
+                idle.set()
+            elif SessionEventType is not None and t == SessionEventType.SESSION_ERROR:
+                message = getattr(getattr(event, "data", None), "message", "session error")
+                conn.emit(events.run_error(str(message)))
+                idle.set()
+            else:
+                translator.handle(event)
 
-    unsubscribe = runtime.session.on(on_event)
-    try:
-        # Prepend a compact world digest so the agent stays consistent without the full doc.
-        snapshot = runtime.store.snapshot() if runtime.store is not None else {}
-        await runtime.session.send(wrap_turn_input(snapshot, text))
-        await idle.wait()
-    finally:
-        unsubscribe()
+        unsubscribe = runtime.session.on(on_event)
+        try:
+            snapshot = runtime.store.snapshot() if runtime.store is not None else {}
+            if active_persona is not None:
+                # In character: persona wrapper instead of the worldbuilder digest.
+                wrapped = persona.wrap_persona_input(active_persona, text)
+            else:
+                # Prepend a compact world digest so the agent stays consistent.
+                wrapped = wrap_turn_input(snapshot, text)
+            await runtime.session.send(wrapped)
+            await idle.wait()
+        finally:
+            unsubscribe()
 
-    conn.emit(events.run_finished(thread_id, run_id))
+        conn.emit(events.run_finished(thread_id, run_id))
 
-    # After the turn, auto-render sigils for any new factions (two-phase async assets).
+    # After the turn (lock released), auto-render sigils for any new factions.
     if runtime.store is not None:
         await maybe_render_sigils(runtime.store, conn.emit)

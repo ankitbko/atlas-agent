@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from copilot import define_tool
 from copilot.tools import ToolInvocation, Tool
 
+from .agui import events
 from .commit import commit_world_patch
 from .runtime import runtime
 
@@ -32,6 +33,34 @@ class GetWorldSnapshotParams(BaseModel):
     pass
 
 
+class FocusEntityParams(BaseModel):
+    id: str = Field(description="The id of the entity to focus (city_*, faction_*, npc_*, evt_*).")
+    kind: str = Field("", description="Optional hint: 'city' | 'faction' | 'npc' | 'event'.")
+
+
+class ZoomToCityParams(BaseModel):
+    id: str = Field(description="The city id to scroll/zoom the map to.")
+
+
+class PlayEventAnimationParams(BaseModel):
+    eventId: str = Field(description="The timeline event id to animate.")
+    label: str = Field("", description="Optional short caption shown during the animation.")
+
+
+class RequestApprovalParams(BaseModel):
+    action: str = Field(description="Machine-readable action key, e.g. 'raze_city', 'kill_npc'.")
+    summary: str = Field(description="Human-readable question shown to the user.")
+    payload: dict = Field(default_factory=dict, description="Structured details of the proposed change.")
+    editable: bool = Field(True, description="Whether the user may edit the payload before approving.")
+
+
+class NpcDialogueParams(BaseModel):
+    npcId: str = Field(description="The id of the NPC to speak as (npc_*).")
+
+
+_APPROVAL_TIMEOUT_S = 120.0  # cap below the runtime tool-call ceiling (R7); see Phase-0 spike.
+
+
 async def _apply_world_patch(params: ApplyWorldPatchParams, inv: ToolInvocation) -> str:
     if runtime.store is None:
         return json.dumps({"ok": False, "error": "no active world"})
@@ -41,8 +70,74 @@ async def _apply_world_patch(params: ApplyWorldPatchParams, inv: ToolInvocation)
 
 async def _get_world_snapshot(params: GetWorldSnapshotParams, inv: ToolInvocation) -> str:
     if runtime.store is None:
-        return json.dumps({"error": "no active world"})
+        return json.dumps({"ok": False, "error": "no active world"})
     return json.dumps(runtime.store.snapshot())
+
+
+def _emit_ui_tool(inv: ToolInvocation, name: str, args: dict) -> str:
+    """Fire-and-forget UI tool: forward an AG-UI tool call to the browser, return immediately."""
+    conn = runtime.conn
+    if conn is None:
+        return json.dumps({"ok": False, "error": "no client connected"})
+    tcid = inv.tool_call_id or events.new_id("tc")
+    conn.emit(events.tool_call_start(tcid, name))
+    conn.emit(events.tool_call_args(tcid, json.dumps(args)))
+    conn.emit(events.tool_call_end(tcid))
+    return json.dumps({"ok": True})
+
+
+async def _focus_entity(params: FocusEntityParams, inv: ToolInvocation) -> str:
+    return _emit_ui_tool(inv, "focus_entity", {"id": params.id, "kind": params.kind})
+
+
+async def _zoom_to_city(params: ZoomToCityParams, inv: ToolInvocation) -> str:
+    return _emit_ui_tool(inv, "zoom_to_city", {"id": params.id})
+
+
+async def _play_event_animation(params: PlayEventAnimationParams, inv: ToolInvocation) -> str:
+    return _emit_ui_tool(inv, "play_event_animation", {"eventId": params.eventId, "label": params.label})
+
+
+async def _request_world_approval(params: RequestApprovalParams, inv: ToolInvocation) -> str:
+    """Model-driven HITL: forward an approval card to the browser and AWAIT the user's decision."""
+    conn = runtime.conn
+    if conn is None:
+        return json.dumps({"approved": False, "error": "no client connected"})
+    tcid = inv.tool_call_id or events.new_id("tc")
+    # Create the future BEFORE emitting, so a fast browser response can't be lost (no race).
+    conn.pending.create(tcid)
+    conn.emit(events.tool_call_start(tcid, "request_world_approval"))
+    conn.emit(events.tool_call_args(tcid, json.dumps({
+        "action": params.action,
+        "summary": params.summary,
+        "payload": params.payload,
+        "editable": params.editable,
+    })))
+    conn.emit(events.tool_call_end(tcid))
+    result = await conn.pending.wait(tcid, timeout=_APPROVAL_TIMEOUT_S)
+    # Normalize: a timeout/cancel resolves to not-approved.
+    if not isinstance(result, dict):
+        result = {"approved": False}
+    result.setdefault("approved", False)
+    return json.dumps(result)
+
+
+async def _begin_npc_dialogue(params: NpcDialogueParams, inv: ToolInvocation) -> str:
+    from . import persona
+    npc = persona.begin(params.npcId)
+    if npc is None:
+        return json.dumps({"ok": False, "error": f"no npc with id {params.npcId}"})
+    runtime.emit(events.custom("npc_dialogue", {
+        "active": True, "npcId": npc.get("id"), "npcName": npc.get("name"),
+    }))
+    return json.dumps({"ok": True, "speakingAs": npc.get("name")})
+
+
+async def _end_npc_dialogue(params: GetWorldSnapshotParams, inv: ToolInvocation) -> str:
+    from . import persona
+    persona.end()
+    runtime.emit(events.custom("npc_dialogue", {"active": False}))
+    return json.dumps({"ok": True})
 
 
 def build_tools() -> list[Tool]:
@@ -62,6 +157,60 @@ def build_tools() -> list[Tool]:
             "get_world_snapshot",
             description="Return the current full world state as JSON.",
             handler=_get_world_snapshot,
+            params_type=GetWorldSnapshotParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "focus_entity",
+            description=(
+                "Direct the user's attention to an entity in the UI (opens a city dossier / "
+                "highlights a faction). Use after creating or significantly changing an entity."
+            ),
+            handler=_focus_entity,
+            params_type=FocusEntityParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "zoom_to_city",
+            description="Scroll/zoom the map to a city so the user can see it.",
+            handler=_zoom_to_city,
+            params_type=ZoomToCityParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "play_event_animation",
+            description="Play a brief animation for a timeline event (e.g. a war or founding).",
+            handler=_play_event_animation,
+            params_type=PlayEventAnimationParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "request_world_approval",
+            description=(
+                "Ask the user to approve a DESTRUCTIVE or world-altering change BEFORE you commit "
+                "it (razing a city, killing a named NPC, ending a faction). Returns "
+                "{approved: bool, editedArgs?: object}. Only apply the change if approved; if the "
+                "user provided editedArgs, apply those instead of your original proposal."
+            ),
+            handler=_request_world_approval,
+            params_type=RequestApprovalParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "begin_npc_dialogue",
+            description=(
+                "Start speaking IN CHARACTER as an NPC. After calling this, your replies are that "
+                "character's own words until end_npc_dialogue. Use when the user wants to talk to a "
+                "specific character."
+            ),
+            handler=_begin_npc_dialogue,
+            params_type=NpcDialogueParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "end_npc_dialogue",
+            description="Stop speaking as an NPC and return to narrating as the game master.",
+            handler=_end_npc_dialogue,
             params_type=GetWorldSnapshotParams,
             skip_permission=True,
         ),

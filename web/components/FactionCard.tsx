@@ -5,6 +5,7 @@
 // influence, goals, and war/alliance relationships.
 
 import type { Asset, Faction } from "@/lib/worldTypes";
+import { toText, toTextList } from "@/lib/worldTypes";
 
 const influenceColor: Record<string, string> = {
   high: "#16a34a",
@@ -59,12 +60,25 @@ function Sigil({ asset, seed }: { asset?: Asset; seed: string }) {
   );
 }
 
-export default function FactionCard({ faction, asset }: { faction: Faction; asset?: Asset }) {
+export default function FactionCard({
+  faction,
+  asset,
+  color = "#94a3b8",
+  cities = [],
+  onCityClick,
+}: {
+  faction: Faction;
+  asset?: Asset;
+  color?: string;
+  cities?: { id: string; name?: string }[];
+  onCityClick?: (id: string) => void;
+}) {
   const inf = (faction.influence ?? "").toLowerCase();
   return (
     <div
       style={{
         border: "1px solid #e2e8f0",
+        borderLeft: `4px solid ${color}`,
         borderRadius: 10,
         padding: 12,
         background: "#fff",
@@ -80,7 +94,7 @@ export default function FactionCard({ faction, asset }: { faction: Faction; asse
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 14 }}>{faction.name ?? faction.id}</strong>
+          <strong style={{ fontSize: 14 }}>{toText(faction.name) || faction.id}</strong>
           {faction.influence && (
             <span
               style={{
@@ -96,21 +110,45 @@ export default function FactionCard({ faction, asset }: { faction: Faction; asse
             </span>
           )}
         </div>
-        {faction.type && <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{faction.type}</div>}
+        {faction.type && <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>{toText(faction.type)}</div>}
         {faction.summary && (
-          <div style={{ fontSize: 12, color: "#334155", marginTop: 6, lineHeight: 1.45 }}>{faction.summary}</div>
+          <div style={{ fontSize: 12, color: "#334155", marginTop: 6, lineHeight: 1.45 }}>{toText(faction.summary)}</div>
         )}
-        {!!faction.goals?.length && (
+        {!!toTextList(faction.goals).length && (
           <div style={{ fontSize: 11, color: "#475569", marginTop: 8, lineHeight: 1.4 }}>
             <span style={{ fontWeight: 600 }}>Goals: </span>
-            {faction.goals.slice(0, 3).join(" · ")}
+            {toTextList(faction.goals).slice(0, 3).join(" · ")}
           </div>
         )}
-        {!!faction.atWarWith?.length && (
-          <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 6 }}>⚔ at war: {faction.atWarWith.join(", ")}</div>
+        {!!cities.length && (
+          <div style={{ fontSize: 11, color: "#475569", marginTop: 8, lineHeight: 1.5 }}>
+            <span style={{ fontWeight: 600 }}>🏙 Holds: </span>
+            {cities.map((c, i) => (
+              <span key={c.id}>
+                {i > 0 && ", "}
+                <button
+                  onClick={() => onCityClick?.(c.id)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    color: "#2563eb",
+                    cursor: "pointer",
+                    fontSize: 11,
+                    textDecoration: "underline",
+                  }}
+                >
+                  {c.name ?? c.id}
+                </button>
+              </span>
+            ))}
+          </div>
         )}
-        {!!faction.alliesWith?.length && (
-          <div style={{ fontSize: 11, color: "#15803d", marginTop: 2 }}>🤝 allied: {faction.alliesWith.join(", ")}</div>
+        {!!toTextList(faction.atWarWith).length && (
+          <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 6 }}>⚔ at war: {toTextList(faction.atWarWith).join(", ")}</div>
+        )}
+        {!!toTextList(faction.alliesWith).length && (
+          <div style={{ fontSize: 11, color: "#15803d", marginTop: 2 }}>🤝 allied: {toTextList(faction.alliesWith).join(", ")}</div>
         )}
       </div>
     </div>

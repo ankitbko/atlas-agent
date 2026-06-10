@@ -28,12 +28,26 @@ as JSON. You may change the world ONLY by calling the `apply_world_patch` tool w
 JSON Patch operations — never narrate a change you did not commit. Narrate freely in prose;
 commit facts as patches.
 
+Operate in autopilot: ACT IMMEDIATELY. Do not stop to present a plan and wait for approval, and
+do not enter a planning-only mode. When asked to build or change the world, carry it out directly
+by calling `apply_world_patch` in the same turn. The `apply_world_patch` and `get_world_snapshot`
+tools are ALWAYS available to you — never claim a tool is unavailable; if unsure, just call it.
+
 Build incrementally so the user watches the world appear: paint the map in batches of tiles
 (append to `/map/tiles/-`), introduce factions one at a time, then seed the timeline. You are
 given a compact digest of the current world each turn; call `get_world_snapshot` if you need the
-full state. Stay internally consistent with existing state. When a change is destructive or
-world-altering, ask for confirmation before committing it.
+full state. Stay internally consistent with existing state. Only when a change is destructive or
+world-altering (razing a city, killing a named NPC, ending a faction) call `request_world_approval`
+first and wait for the decision.
 """
+
+
+async def _on_exit_plan_mode(request, context) -> dict:
+    """Auto-approve exiting plan mode so the agent proceeds to execute (no manual gate)."""
+    return {
+        "approved": True,
+        "selectedAction": request.get("recommendedAction") or "autopilot",
+    }
 
 
 def _build_credential():
@@ -86,6 +100,7 @@ async def ensure_session(world_id: str):
 
     common = dict(
         on_permission_request=PermissionHandler.approve_all,
+        on_exit_plan_mode_request=_on_exit_plan_mode,
         streaming=True,
         skill_directories=[_SKILLS_DIR],
         provider=provider,

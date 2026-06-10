@@ -3,6 +3,7 @@
 // Timeline — a vertical scroller of world events, ordered by year. Pure function of state.
 
 import type { TimelineEvent } from "@/lib/worldTypes";
+import { toText } from "@/lib/worldTypes";
 
 export default function Timeline({ events }: { events: TimelineEvent[] }) {
   if (!events.length) {
@@ -35,10 +36,10 @@ export default function Timeline({ events }: { events: TimelineEvent[] }) {
             }}
           />
           <div style={{ fontSize: 12, fontWeight: 700, color: "#0f172a" }}>
-            {e.year != null ? `Year ${e.year}` : ""} — {e.title ?? "(untitled)"}
+            {e.year != null ? `Year ${e.year}` : ""} — {toText(e.title) || "(untitled)"}
           </div>
           {e.summary && (
-            <div style={{ fontSize: 12, color: "#475569", marginTop: 2, lineHeight: 1.4 }}>{e.summary}</div>
+            <div style={{ fontSize: 12, color: "#475569", marginTop: 2, lineHeight: 1.4 }}>{toText(e.summary)}</div>
           )}
         </div>
       ))}

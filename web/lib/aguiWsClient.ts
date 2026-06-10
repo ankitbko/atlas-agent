@@ -80,6 +80,14 @@ export class AtlasClient {
     this.send({ type: "tool_result", toolCallId, result });
   }
 
+  beginNpcDialogue(npcId: string) {
+    this.send({ type: "begin_npc_dialogue", npcId });
+  }
+
+  endNpcDialogue() {
+    this.send({ type: "end_npc_dialogue" });
+  }
+
   onEvent(l: Listener) {
     this.listeners.add(l);
     return () => this.listeners.delete(l);

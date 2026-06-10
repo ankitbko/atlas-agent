@@ -1,13 +1,17 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAtlasWorld } from "@/lib/useAtlasWorld";
 import ActivityStrip from "@/components/ActivityStrip";
 import FactionCard from "@/components/FactionCard";
 import Timeline from "@/components/Timeline";
 import CityDossier from "@/components/CityDossier";
-import { assetForOwner, cityById, type City } from "@/lib/worldTypes";
+import ApprovalCard from "@/components/ApprovalCard";
+import NpcChat from "@/components/NpcChat";
+import Markdown from "@/components/Markdown";
+import { assetForOwner, cityById, toText, type City } from "@/lib/worldTypes";
+import { factionColor, citiesOfFaction } from "@/lib/factionColors";
 
 const MapCanvas = dynamic(() => import("@/components/MapCanvas"), { ssr: false });
 
@@ -26,18 +30,110 @@ const sectionTitle: React.CSSProperties = {
   margin: "0 0 8px",
 };
 
+function Spinner({ dark = false }: { dark?: boolean }) {
+  return (
+    <span
+      style={{
+        width: 13,
+        height: 13,
+        borderRadius: "50%",
+        border: `2px solid ${dark ? "rgba(15,23,42,0.25)" : "rgba(255,255,255,0.4)"}`,
+        borderTopColor: dark ? "#0f172a" : "#fff",
+        display: "inline-block",
+        animation: "atlasSpin 0.7s linear infinite",
+      }}
+    />
+  );
+}
+
 export default function Page() {
-  const { worldId, status, running, world, narration, reasoning, activities, sendInput } =
-    useAtlasWorld();
+  const {
+    worldId,
+    status,
+    running,
+    busy,
+    world,
+    narration,
+    reasoning,
+    activities,
+    uiCommands,
+    consumeUiCommands,
+    pendingApproval,
+    resolveApproval,
+    npcDialogue,
+    npcMessages,
+    npcStreaming,
+    beginNpcDialogue,
+    endNpcDialogue,
+    sendNpcMessage,
+    sendInput,
+  } = useAtlasWorld();
   const [text, setText] = useState("");
   const [selectedCityId, setSelectedCityId] = useState<string | null>(null);
+  const [dragFactionId, setDragFactionId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const selectedCity: City | null = cityById(world, selectedCityId ?? undefined) ?? null;
 
   const submit = () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t || busy) return;
     sendInput(t);
     setText("");
+  };
+
+  // React to agent-driven UI tools. Process the WHOLE queue each render so no command is lost
+  // when several arrive in one turn (e.g. focus + zoom + play_event_animation during a war).
+  useEffect(() => {
+    if (!uiCommands.length) return;
+    const cmds = consumeUiCommands();
+    for (const { name, args } of cmds) {
+      if (name === "focus_entity" || name === "zoom_to_city") {
+        const id = String(args.id ?? "");
+        if (id.startsWith("city_")) {
+          setSelectedCityId(id);
+          document.getElementById(`city-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        } else if (id.startsWith("faction_")) {
+          document.getElementById(`faction-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      } else if (name === "play_event_animation") {
+        setToast(`▶ ${args.label || "event"}`);
+        setTimeout(() => setToast(null), 3200);
+      }
+    }
+  }, [uiCommands, consumeUiCommands]);
+
+  const flash = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 2400);
+  };
+
+  // Drag one faction onto another → ask the agent to play out the conflict.
+  const onFactionDrop = (targetId: string) => {
+    if (!dragFactionId || dragFactionId === targetId) return;
+    const aId = dragFactionId;
+    setDragFactionId(null);
+    if (busy) {
+      flash("The agent is busy — wait for the current turn to finish.");
+      return;
+    }
+    const a = world?.factions?.find((f: import("@/lib/worldTypes").Faction) => f.id === aId);
+    const b = world?.factions?.find((f: import("@/lib/worldTypes").Faction) => f.id === targetId);
+    sendInput(
+      `${toText(a?.name) || aId} goes to war with ${toText(b?.name) || targetId}. Play out the conflict: ` +
+        `narrate it, update factions' atWarWith and any affected cities' status, and add a timeline event. ` +
+        `If any city would be destroyed or a named NPC killed, call request_world_approval first.`
+    );
+  };
+
+  const expandCity = (city: City) => {
+    if (busy) {
+      flash("The agent is busy — wait for the current turn to finish.");
+      return;
+    }
+    sendInput(
+      `Expand ${toText(city.name) || city.id} (${city.id}): add its ruler, 2-3 notable NPCs, its main exports, ` +
+        `and a few rumors. Use apply_world_patch and keep it consistent with existing state.`
+    );
   };
 
   return (
@@ -63,40 +159,63 @@ export default function Page() {
             }}
           />
           {status}
-          {running ? " · thinking…" : ""}
+          {busy ? " · thinking…" : ""}
         </span>
         <code style={{ marginLeft: "auto", fontSize: 12, color: "#64748b" }}>{worldId}</code>
       </header>
 
-      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && submit()}
-          placeholder='Seed a world — e.g. "a fading desert empire that worships extinct gods"'
+          disabled={busy || status !== "open"}
+          placeholder={
+            busy
+              ? "The agent is working… please wait"
+              : 'Seed a world — e.g. "a fading desert empire that worships extinct gods"'
+          }
           style={{
             flex: 1,
             padding: "10px 12px",
             borderRadius: 8,
             border: "1px solid #cbd5e1",
             fontSize: 14,
+            background: busy ? "#f1f5f9" : "#fff",
+            color: busy ? "#94a3b8" : "#0f172a",
           }}
         />
         <button
           onClick={submit}
-          disabled={status !== "open"}
+          disabled={status !== "open" || busy || !text.trim()}
           style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
             padding: "10px 18px",
             borderRadius: 8,
             border: "none",
-            background: status === "open" ? "#0f172a" : "#94a3b8",
+            background: status === "open" && !busy ? "#0f172a" : "#94a3b8",
             color: "white",
             fontSize: 14,
-            cursor: status === "open" ? "pointer" : "not-allowed",
+            cursor: status === "open" && !busy && text.trim() ? "pointer" : "not-allowed",
+            minWidth: 96,
+            justifyContent: "center",
           }}
         >
-          Send
+          {busy && <Spinner />}
+          {busy ? "Working" : "Send"}
         </button>
+      </div>
+
+      {/* Working banner — unambiguous "something is happening" cue */}
+      <div style={{ height: 22, marginBottom: 10 }}>
+        {busy && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13, color: "#0f172a" }}>
+            <Spinner dark />
+            <span>Atlas is shaping the world…</span>
+          </div>
+        )}
       </div>
 
       <ActivityStrip activities={activities} />
@@ -118,14 +237,39 @@ export default function Page() {
               height={world?.map?.height ?? 0}
               tiles={world?.map?.tiles ?? []}
               cities={world?.cities ?? []}
+              cityColor={(c) => factionColor(world, (c as City).factionId)}
+              onCityClick={(id) => setSelectedCityId(id)}
             />
+            {/* Faction legend — which color is which faction, and how many cities it holds */}
+            {!!(world?.factions ?? []).length && (
+              <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", gap: 12 }}>
+                {(world?.factions ?? []).map((f: import("@/lib/worldTypes").Faction) => {
+                  const held = citiesOfFaction(world, f).length;
+                  return (
+                    <span
+                      key={f.id}
+                      onClick={() => document.getElementById(`faction-${f.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", color: "#334155" }}
+                    >
+                      <span style={{ width: 11, height: 11, borderRadius: 3, background: factionColor(world, f.id), display: "inline-block" }} />
+                      {toText(f.name) || f.id}
+                      <span style={{ color: "#94a3b8" }}>· {held} {held === 1 ? "city" : "cities"}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
             {!!(world?.cities ?? []).length && (
               <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", gap: 6 }}>
                 {(world?.cities ?? []).map((c: import("@/lib/worldTypes").City) => (
                   <button
                     key={c.id}
+                    id={`city-${c.id}`}
                     onClick={() => setSelectedCityId(c.id)}
                     style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
                       fontSize: 12,
                       padding: "3px 10px",
                       borderRadius: 999,
@@ -135,7 +279,23 @@ export default function Page() {
                       cursor: "pointer",
                     }}
                   >
-                    {c.name ?? c.id}
+                    {c.factionId && (
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: 999,
+                          background: factionColor(world, c.factionId),
+                          display: "inline-block",
+                        }}
+                      />
+                    )}
+                    {toText(c.name) || c.id}
+                    {c.status && (
+                      <span style={{ fontSize: 10, color: selectedCityId === c.id ? "#cbd5e1" : "#94a3b8" }}>
+                        · {toText(c.status)}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -143,7 +303,14 @@ export default function Page() {
           </div>
 
           <div>
-            <h2 style={sectionTitle}>Factions</h2>
+            <h2 style={sectionTitle}>
+              Factions
+              {(world?.factions ?? []).length > 1 && (
+                <span style={{ fontWeight: 400, textTransform: "none", marginLeft: 8, color: "#94a3b8" }}>
+                  — drag one onto another to start a war
+                </span>
+              )}
+            </h2>
             {(world?.factions ?? []).length ? (
               <div
                 style={{
@@ -153,7 +320,28 @@ export default function Page() {
                 }}
               >
                 {(world?.factions ?? []).map((f: import("@/lib/worldTypes").Faction) => (
-                  <FactionCard key={f.id} faction={f} asset={assetForOwner(world, f.id, "sigil")} />
+                  <div
+                    key={f.id}
+                    id={`faction-${f.id}`}
+                    draggable={!busy}
+                    onDragStart={() => !busy && setDragFactionId(f.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => onFactionDrop(f.id)}
+                    style={{
+                      cursor: busy ? "default" : "grab",
+                      opacity: dragFactionId === f.id ? 0.5 : 1,
+                      outline: dragFactionId && dragFactionId !== f.id ? "2px dashed #cbd5e1" : "none",
+                      borderRadius: 10,
+                    }}
+                  >
+                    <FactionCard
+                      faction={f}
+                      asset={assetForOwner(world, f.id, "sigil")}
+                      color={factionColor(world, f.id)}
+                      cities={citiesOfFaction(world, f)}
+                      onCityClick={(id) => setSelectedCityId(id)}
+                    />
+                  </div>
                 ))}
               </div>
             ) : (
@@ -177,16 +365,19 @@ export default function Page() {
                 minHeight: 220,
                 maxHeight: 420,
                 overflowY: "auto",
-                whiteSpace: "pre-wrap",
                 padding: 14,
                 borderRadius: 10,
                 background: "#f8fafc",
                 border: "1px solid #e2e8f0",
                 fontSize: 14,
-                lineHeight: 1.6,
+                color: "#334155",
               }}
             >
-              {narration || <span style={{ color: "#94a3b8" }}>The agent's story will stream here…</span>}
+              {narration ? (
+                <Markdown>{narration}</Markdown>
+              ) : (
+                <span style={{ color: "#94a3b8" }}>The agent's story will stream here…</span>
+              )}
             </div>
           </div>
 
@@ -229,7 +420,47 @@ export default function Page() {
         </pre>
       </details>
 
-      <CityDossier city={selectedCity} world={world} onClose={() => setSelectedCityId(null)} />
+      <CityDossier
+        city={selectedCity}
+        world={world}
+        onClose={() => setSelectedCityId(null)}
+        onExpand={expandCity}
+        onTalkToNpc={(npc) => beginNpcDialogue(npc.id, (typeof npc.name === "string" && npc.name) || npc.id)}
+        busy={busy}
+      />
+
+      {npcDialogue && (
+        <NpcChat
+          dialogue={npcDialogue}
+          messages={npcMessages}
+          streaming={npcStreaming}
+          busy={busy}
+          onSend={sendNpcMessage}
+          onClose={endNpcDialogue}
+        />
+      )}
+
+      {pendingApproval && <ApprovalCard approval={pendingApproval} onResolve={resolveApproval} />}
+
+      {toast && (
+        <div
+          style={{
+            position: "fixed",
+            bottom: 24,
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "#0f172a",
+            color: "#fff",
+            padding: "10px 18px",
+            borderRadius: 999,
+            fontSize: 14,
+            boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+            zIndex: 80,
+          }}
+        >
+          {toast}
+        </div>
+      )}
     </main>
   );
 }

@@ -20,3 +20,9 @@ body {
     opacity: 1;
   }
 }
+
+@keyframes atlasSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}

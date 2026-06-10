@@ -21,6 +21,8 @@ class Connection:
     def __init__(self) -> None:
         self.outbound: asyncio.Queue[dict] = asyncio.Queue()
         self.pending = PendingRegistry()
+        self.turn_lock = asyncio.Lock()
+        self.turn_tasks: list[asyncio.Task] = []
 
     def emit(self, event: dict) -> None:
         self.outbound.put_nowait(event)
@@ -33,6 +35,8 @@ class AtlasRuntime:
         self.world_id: str | None = None
         self.store: WorldStore | None = None
         self.conn: Connection | None = None
+        # Active NPC persona (dict from world_store) or None when speaking as the narrator.
+        self.persona: dict[str, Any] | None = None
 
     def emit(self, event: dict) -> None:
         """Enqueue an AG-UI event on the current connection (no-op if none)."""

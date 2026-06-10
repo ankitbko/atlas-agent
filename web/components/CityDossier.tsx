@@ -4,7 +4,7 @@
 // (state.ui.selectedEntity, or a click in the cities list). Lists ruler + resident NPCs.
 
 import type { City, Faction, Npc, World } from "@/lib/worldTypes";
-import { npcById } from "@/lib/worldTypes";
+import { npcById, toText } from "@/lib/worldTypes";
 
 // Fields rendered explicitly elsewhere — excluded from the generic "more" list.
 const HANDLED = new Set([
@@ -21,18 +21,24 @@ export default function CityDossier({
   city,
   world,
   onClose,
+  onExpand,
+  onTalkToNpc,
+  busy = false,
 }: {
   city: City | null;
   world: World | null;
   onClose: () => void;
+  onExpand?: (city: City) => void;
+  onTalkToNpc?: (npc: Npc) => void;
+  busy?: boolean;
 }) {
   if (!city) return null;
   const tile = city.tile ?? (typeof city.x === "number" ? { x: city.x, y: city.y } : undefined);
   const ruler = npcById(world, city.rulerId as string | undefined);
   const faction = factionById(world, city.factionId as string | undefined);
   const residents: Npc[] = (world?.npcs ?? []).filter((n) => n.cityId === city.id);
-  const exports = (city.exports as string[] | undefined) ?? [];
-  const rumors = (city.rumors as string[] | undefined) ?? [];
+  const exports = ((city.exports as unknown[] | undefined) ?? []).map(toText).filter(Boolean);
+  const rumors = ((city.rumors as unknown[] | undefined) ?? []).map(toText).filter(Boolean);
   const extra = Object.entries(city).filter(
     ([k, v]) => !HANDLED.has(k) && v != null && typeof v !== "object"
   );
@@ -54,7 +60,7 @@ export default function CityDossier({
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h3 style={{ margin: 0, fontSize: 18 }}>{city.name ?? city.id}</h3>
+        <h3 style={{ margin: 0, fontSize: 18 }}>{toText(city.name) || city.id}</h3>
         <button
           onClick={onClose}
           style={{ border: "none", background: "transparent", fontSize: 20, cursor: "pointer", color: "#64748b" }}
@@ -63,18 +69,18 @@ export default function CityDossier({
         </button>
       </div>
       <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
-        {city.kind ?? "settlement"}
+        {toText(city.kind) || "settlement"}
         {tile ? ` · (${tile.x},${tile.y})` : ""}
         {city.status ? ` · ${city.status}` : ""}
         {typeof city.population === "number" ? ` · pop ${city.population.toLocaleString()}` : ""}
       </div>
       {faction && (
         <div style={{ fontSize: 12, color: "#475569", marginTop: 4 }}>
-          Aligned with <strong>{faction.name ?? faction.id}</strong>
+          Aligned with <strong>{toText(faction.name) || faction.id}</strong>
         </div>
       )}
       {city.summary && (
-        <p style={{ fontSize: 13, color: "#334155", lineHeight: 1.5, marginTop: 12 }}>{city.summary}</p>
+        <p style={{ fontSize: 13, color: "#334155", lineHeight: 1.5, marginTop: 12 }}>{toText(city.summary)}</p>
       )}
 
       {!!exports.length && (
@@ -91,21 +97,14 @@ export default function CityDossier({
 
       {ruler && (
         <Section label="Ruler">
-          <div style={{ fontSize: 13, fontWeight: 600 }}>{ruler.name}</div>
-          {ruler.role && <div style={{ fontSize: 12, color: "#64748b" }}>{ruler.role}</div>}
+          <NpcRow npc={ruler} onTalk={onTalkToNpc} busy={busy} />
         </Section>
       )}
 
       {!!residents.length && (
         <Section label="Notable NPCs">
           {residents.map((n) => (
-            <div key={n.id} style={{ marginTop: 6 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{n.name}</div>
-              {n.role && <div style={{ fontSize: 12, color: "#64748b" }}>{n.role}</div>}
-              {(n.goal || n.personality) && (
-                <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>{n.goal ?? n.personality}</div>
-              )}
-            </div>
+            <NpcRow key={n.id} npc={n} onTalk={onTalkToNpc} busy={busy} />
           ))}
         </Section>
       )}
@@ -125,15 +124,35 @@ export default function CityDossier({
           {extra.map(([k, v]) => (
             <div key={k} style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>
               <span style={{ color: "#94a3b8" }}>{k}: </span>
-              {String(v)}
+              {toText(v)}
             </div>
           ))}
         </Section>
       )}
 
-      <div style={{ marginTop: 16, fontSize: 11, color: "#94a3b8", lineHeight: 1.4 }}>
-        Tip: ask the agent to “expand {city.name ?? "this city"} — add its districts, NPCs and
-        rumors” to enrich this dossier.
+      <div style={{ marginTop: 18 }}>
+        {onExpand && (
+          <button
+            onClick={() => !busy && onExpand(city)}
+            disabled={busy}
+            style={{
+              width: "100%",
+              padding: "9px 14px",
+              borderRadius: 8,
+              border: "none",
+              background: busy ? "#94a3b8" : "#0f172a",
+              color: "#fff",
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: busy ? "not-allowed" : "pointer",
+            }}
+          >
+            {busy ? "Agent is working…" : "✦ Expand this city"}
+          </button>
+        )}
+        <div style={{ marginTop: 10, fontSize: 11, color: "#94a3b8", lineHeight: 1.4 }}>
+          Asks the agent to flesh out {toText(city.name) || "this city"} — ruler, NPCs, exports and rumors.
+        </div>
       </div>
     </div>
   );
@@ -144,6 +163,39 @@ function Section({ label, children }: { label: string; children: React.ReactNode
     <div style={{ marginTop: 14 }}>
       <div style={{ fontSize: 11, textTransform: "uppercase", color: "#64748b", marginBottom: 4 }}>{label}</div>
       {children}
+    </div>
+  );
+}
+
+function NpcRow({ npc, onTalk, busy }: { npc: Npc; onTalk?: (n: Npc) => void; busy: boolean }) {
+  return (
+    <div style={{ marginTop: 6, display: "flex", alignItems: "flex-start", gap: 8 }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 600 }}>{toText(npc.name)}</div>
+        {npc.role && <div style={{ fontSize: 12, color: "#64748b" }}>{toText(npc.role)}</div>}
+        {(npc.goal || npc.personality) && (
+          <div style={{ fontSize: 12, color: "#475569", marginTop: 2 }}>{toText(npc.goal ?? npc.personality)}</div>
+        )}
+      </div>
+      {onTalk && (
+        <button
+          onClick={() => !busy && onTalk(npc)}
+          disabled={busy}
+          title={busy ? "Agent is working…" : `Talk to ${toText(npc.name)}`}
+          style={{
+            flexShrink: 0,
+            fontSize: 12,
+            padding: "4px 10px",
+            borderRadius: 999,
+            border: "1px solid #cbd5e1",
+            background: busy ? "#f1f5f9" : "#fff",
+            color: busy ? "#94a3b8" : "#0f172a",
+            cursor: busy ? "not-allowed" : "pointer",
+          }}
+        >
+          🎭 Talk
+        </button>
+      )}
     </div>
   );
 }

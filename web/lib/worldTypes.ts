@@ -118,3 +118,28 @@ export function assetForOwner(world: World | null, ownerId?: string, kind = "sig
   if (!world || !ownerId) return undefined;
   return (world.assets ?? []).find((a) => a.ownerId === ownerId && a.kind === kind);
 }
+
+// The agent sometimes emits list items / fields as objects (e.g. a rumor as
+// {id, text, credibility}, a goal as {text}) instead of plain strings. Render any shape safely
+// as a short label so React never receives a raw object as a child.
+export function toText(v: unknown): string {
+  if (v == null) return "";
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    const pick = o.text ?? o.label ?? o.name ?? o.title ?? o.summary ?? o.value;
+    if (typeof pick === "string") return pick;
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return String(v);
+    }
+  }
+  return String(v);
+}
+
+// Coerce an unknown value to an array of label strings (drops empties).
+export function toTextList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.map(toText).filter(Boolean);
+}
