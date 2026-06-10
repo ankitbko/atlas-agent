@@ -1,0 +1,104 @@
+"""Copilot session lifecycle for Atlas.
+
+One session per process, ``session_id == worldId`` (durable per hosted-agent session VM). Brings
+up a GitHub Copilot SDK session with the Atlas tool catalog registered and a worldbuilding system
+message appended. Reuses the BYOK provider + Managed Identity wiring from the daily-standup
+sample.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+
+from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+
+from copilot import CopilotClient
+from copilot.session import PermissionHandler, ProviderConfig
+
+from .runtime import runtime
+from .tools import build_tools
+
+_HERE = pathlib.Path(__file__).parent
+_SKILLS_DIR = str(_HERE.parent / "skills")
+
+SYSTEM_INSTRUCTION = """\
+You are Atlas, a worldbuilding co-author and game master. The world is structured state stored
+as JSON. You may change the world ONLY by calling the `apply_world_patch` tool with RFC-6902
+JSON Patch operations — never narrate a change you did not commit. Narrate freely in prose;
+commit facts as patches.
+
+Build incrementally so the user watches the world appear: paint the map in batches of tiles
+(append to `/map/tiles/-`), introduce factions one at a time, then seed the timeline. You are
+given a compact digest of the current world each turn; call `get_world_snapshot` if you need the
+full state. Stay internally consistent with existing state. When a change is destructive or
+world-altering, ask for confirmation before committing it.
+"""
+
+
+def _build_credential():
+    client_id = os.environ.get("AZURE_CLIENT_ID")
+    if client_id:
+        return ManagedIdentityCredential(client_id=client_id)
+    return DefaultAzureCredential()
+
+
+_credential = _build_credential()
+
+
+def _foundry_endpoint() -> str:
+    endpoint = os.environ.get("FOUNDRY_PROJECT_ENDPOINT", "").rstrip("/")
+    if not endpoint:
+        raise EnvironmentError("FOUNDRY_PROJECT_ENDPOINT is not set.")
+    return endpoint
+
+
+def _foundry_token() -> str:
+    return _credential.get_token("https://ai.azure.com/.default").token
+
+
+def _byok_provider() -> tuple[ProviderConfig, str]:
+    model = os.environ.get("AZURE_AI_MODEL_DEPLOYMENT_NAME", "")
+    if not model:
+        raise RuntimeError("AZURE_AI_MODEL_DEPLOYMENT_NAME is not set.")
+    provider = ProviderConfig(
+        type="openai",
+        base_url=_foundry_endpoint() + "/openai/v1",
+        wire_api="responses",
+        bearer_token=_foundry_token(),
+    )
+    return provider, model
+
+
+async def ensure_session(world_id: str):
+    """Resume or create the world's Copilot session, registering Atlas tools. Idempotent."""
+    if runtime.session is not None and runtime.world_id == world_id:
+        return runtime.session
+
+    provider, model = _byok_provider()
+    if runtime.client is None:
+        
+        runtime.client = CopilotClient(
+            base_directory=_HERE.parent / ".copilot",
+            working_directory=os.environ.get("HOME", "/home"),
+        )
+        await runtime.client.start()
+
+    common = dict(
+        on_permission_request=PermissionHandler.approve_all,
+        streaming=True,
+        skill_directories=[_SKILLS_DIR],
+        provider=provider,
+        model=model,
+        tools=build_tools(),
+        system_message={"mode": "append", "content": SYSTEM_INSTRUCTION},
+    )
+
+    try:
+        session = await runtime.client.resume_session(world_id, **common)
+    except Exception:
+        session = await runtime.client.create_session(session_id=world_id, **common)
+
+    runtime.session = session
+    runtime.world_id = world_id
+    return session

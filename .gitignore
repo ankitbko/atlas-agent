@@ -1,0 +1,14 @@
+# server
+__pycache__/
+*.pyc
+.venv/
+world.json
+.env
+# web
+web/node_modules/
+web/.next/
+infra
+.playwright-mcp
+logs
+.copilot
+azure.yaml

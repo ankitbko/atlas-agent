@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/microsoft/AgentSchema/refs/heads/main/schemas/v1.0/AgentManifest.yaml
+name: atlas-agent
+displayName: "Atlas Worldbuilding Agent"
+description: >
+  Atlas — a worldbuilding co-author. A hosted agent that uses the GitHub Copilot SDK as its
+  loop and an in-process AG-UI bridge (over the invocations WebSocket transport) to co-create
+  a living fictional world with a browser client. World state is durable per session.
+metadata:
+    tags:
+        - AI Agent Hosting
+        - GitHub Copilot SDK
+        - AG-UI
+        - Invocations Protocol
+        - Generative UI
+template:
+  kind: hosted
+  name: atlas-agent
+  description: |
+      Atlas — a worldbuilding co-author. A hosted agent that uses the GitHub Copilot SDK as its
+      loop and an in-process AG-UI bridge (over the invocations WebSocket transport) to co-create
+      a living fictional world with a browser client. World state is durable per session.
+  protocols:
+      - protocol: invocations
+        version: 1.0.0
+  resources:
+      cpu: "1"
+      memory: 2Gi
+  environment_variables:
+      - name: AZURE_AI_MODEL_DEPLOYMENT_NAME
+        value: "{{AZURE_AI_MODEL_DEPLOYMENT_NAME}}"
+  code_configuration:
+      runtime: python_3_13
+      entry_point: main.py
+      dependency_resolution: remote_build
+resources:
+  - kind: model
+    id: gpt-5.4
+    name: AZURE_AI_MODEL_DEPLOYMENT_NAME

@@ -1,0 +1,255 @@
+# Atlas — Implementation Plan (v1)
+
+> How to **build** the design in `atlas-design.md` (v4). Single-player; per-world isolation via
+> Foundry hosted-agent sessions (confirmed: platform supports `/invocations_ws` WebSocket and
+> guarantees per-session disk durability). Infra is reused from an existing Foundry project/model
+> (the `daily-standup` sample is the template); this plan focuses on **Atlas app code**.
+>
+> Tracking lives in SQL (`todos`/`todo_deps`); this file is the human-readable source of truth.
+> Build order follows design §12 (hard parts first): **Phase 0 spike → 1 map → 2 entities →
+> 3 interactivity/HITL → 4 NPCs → 5 interrupts/branching → 6 export/polish.**
+
+---
+
+## Repo Layout (monorepo)
+
+```
+atlas-agent/
+  atlas-plan.md · atlas-design.md · atlas-implementation.md
+  server/                         # the hosted agent (Python): invocations host + Copilot SDK + AG-UI bridge
+    main.py                       # entry: builds AtlasHost, registers routes, app.run()
+    atlas/
+      host.py                     # AtlasHost(InvocationAgentServerHost); @app.ws_handler(/invocations_ws)
+      session.py                  # Copilot session lifecycle: BYOK provider, session_id==worldId, resume/create
+      schema.py                   # Pydantic World model + JsonPatchOp; JSON Schema for patch validation
+      world_store.py              # WorldStore: in-memory + $HOME/world.json, store_lock, seq/worldHash, ring buffer
+      commit.py                   # commit_world_patch() — the single writer (validate→apply→persist→emit)
+      digest.py                   # per-turn world digest (ids/relationships, bounded)
+      tools.py                    # define_tool registry: apply_world_patch, get_world_snapshot, UI tools, approval, npc, export
+      assets.py                   # async asset worker (off-turn render via a sub-turn) + synthetic asset run
+      agui/
+        events.py                 # AG-UI event builders (ag-ui encoder)
+        translate.py              # Copilot SessionEventType -> AG-UI event mapping (design §4.2)
+        protocol.py               # WS framing: hello/input/tool_result/resume in; AG-UI out
+        pending.py                # registry of awaited frontend-tool/HITL Futures (resolved by tool_result)
+    skills/
+      worldcraft/SKILL.md         # instructional: tone, naming, patch grammar, incremental discipline
+      npc_actor/SKILL.md          # instructional: in-character persona discipline + secret write-back
+    requirements.txt · Dockerfile · agent.yaml · azure.yaml · infra/ (reuse) · .env.example
+    tests/                        # pytest: patch validation, translate mapping, store seq/hash
+  web/                            # Next.js 15 + CopilotKit frontend
+    app/(world)/page.tsx          # the single Atlas page (CopilotKit provider)
+    lib/aguiWsTransport.ts        # custom @ag-ui/client WebSocket transport → /invocations_ws
+    lib/worldState.ts             # WorldState type + useCoAgent binding + delta reducer
+    components/
+      MapCanvas.tsx               # Konva tiles + city/faction overlays; pan/zoom; animations
+      FactionCard.tsx · Timeline.tsx · CityDossier.tsx · NpcChat.tsx
+      ApprovalCard.tsx            # renderAndWaitForResponse approve/edit/deny
+      ActivityStrip.tsx           # ACTIVITY_SNAPSHOT/DELTA progress chips
+      ReasoningPanel.tsx          # optional REASONING_* stream
+    package.json · next.config.js · tailwind.config.ts
+```
+
+**Reused from `daily-standup` verbatim or lightly edited:** `requirements.txt`
+(`github-copilot-sdk`, `azure-ai-agentserver-invocations`, `azure-ai-agentserver-core`,
+`azure-identity`, `python-dotenv`), `Dockerfile` (EXPOSE 8088, `python main.py`), `agent.yaml`
+(`kind: hosted`, `protocols: invocations`, `code_configuration.entry_point: main.py`),
+`azure.yaml` (`host: azure.ai.agent`), `infra/` (existing-AI-project bicep), the BYOK provider +
+`ManagedIdentityCredential` wiring from `main.py`, and the resume-by-`session_id` pattern.
+
+---
+
+## Stack & key dependencies
+
+- **Server:** Python 3.12/3.13, `github-copilot-sdk`, `azure-ai-agentserver-invocations`/`-core`,
+  `azure-identity`, `jsonpatch` (RFC-6902 apply), `jsonschema` (op validation), `pydantic`.
+- **Frontend:** Next.js 15, React 19, `@copilotkit/react-core` + `@copilotkit/react-ui`,
+  `@ag-ui/client` (custom WS transport), `konva`/`react-konva`, `tailwindcss`, `framer-motion`,
+  `fast-json-patch` (apply deltas client-side).
+- **Deploy:** `azd up` against the existing Foundry project (minimal infra changes).
+
+---
+
+## Phase 0 — Spike / skeleton  *(de-risk R7, R8; prove the loop)*
+
+Goal: **type a prompt → one `apply_world_patch` → one `STATE_DELTA` → state JSON updates on
+screen.** Everything thin; correctness of the pipe over features.
+
+- **0.1 Scaffold server** — copy the `daily-standup` Python scaffold into `server/`; strip the
+  toolbox/MCP specifics; keep BYOK provider, credential, `requirements.txt`, `Dockerfile`,
+  `agent.yaml`, `azure.yaml`, `infra/`. Add `jsonpatch`, `jsonschema`, `pydantic` to requirements.
+- **0.2 `host.py` + `main.py`** — `AtlasHost(InvocationAgentServerHost)`; register
+  `@app.ws_handler` at `/invocations_ws` (auto-accept; enable `ws_ping_interval`). Keep the
+  `@app.invoke_handler` as a health/no-op. On WS connect, read a `hello{worldId}` frame and reply
+  `STATE_SNAPSHOT` (empty) + `MESSAGES_SNAPSHOT`.
+- **0.3 `session.py`** — bring up a Copilot session with `session_id == worldId`, BYOK provider
+  (`ProviderConfig` openai/responses + Foundry endpoint + MI token), `resume_session` else
+  `create_session`. One session per process (one VM per world).
+- **0.4 `tools.py` (skeleton)** — `define_tool apply_world_patch(ops)` that calls
+  `commit_world_patch`; register via `tools=[...]` at session creation. Add `available_tools`
+  including every Atlas tool name (or omit it).
+- **0.5 `world_store.py` + `commit.py` (minimal)** — in-memory dict persisted to
+  `$HOME/world.json`; `commit_world_patch` applies ops, bumps `meta.lastPatchSeq`, appends to a
+  ring buffer, returns `{seq, worldHash, appliedOps}`, and emits `STATE_DELTA` over the live WS
+  (outside `store_lock`).
+- **0.6 `web/` bootstrap** — `create-next-app`; add CopilotKit; implement
+  `lib/aguiWsTransport.ts` (a minimal `@ag-ui/client` transport over WebSocket to
+  `/invocations_ws`); render the raw `useCoAgent` state as JSON; a text box that sends `input`.
+- **0.7 Measure HITL ceiling (R7)** — empirically find the max time a `define_tool` call can stay
+  pending before the SDK/runtime times out the turn; record it (drives `expiresAt` defaults).
+- **0.8 `.env.example` + README (server/web run instructions).**
+
+**Exit:** prompt → `apply_world_patch` → `STATE_DELTA` visible in the browser JSON; `azd up`
+deploys; resume a world and confirm `world.json` persists.
+
+---
+
+## Phase 1 — Map paints itself
+
+Goal: **a sentence → a map paints in, tile by tile.**
+
+- **1.1 `schema.py`** — Pydantic `World` (world/map/tiles/cities) + `JsonPatchOp`; generate the
+  JSON Schema used to validate patch *paths/values*.
+- **1.2 `commit.py` (full)** — RFC-6902 validate (`jsonschema`) + apply (`jsonpatch`); compute
+  `worldHash`; reject malformed ops with a tool error the model can correct (design R4).
+- **1.3 System instruction + `skills/worldcraft/SKILL.md`** — the patch grammar, "change state
+  only via `apply_world_patch`," incremental discipline (tile batches via `/map/tiles/-`, one
+  faction at a time), tone rules.
+- **1.4 `MapCanvas.tsx`** — Konva render of `map.tiles[]` (biome colors) + `cities[]` markers;
+  pan/zoom; apply `STATE_DELTA` (`fast-json-patch`) → incremental repaint.
+- **1.5 `digest.py`** — build the per-turn digest from the store (under `store_lock`) and prepend
+  it to `session.send`; on-demand `detailRef` reads for depth.
+- **1.6 `agui/translate.py` (text + state)** — map `ASSISTANT_MESSAGE_*` → `TEXT_MESSAGE_*`,
+  `SESSION_IDLE` → `RUN_FINISHED`, `SESSION_ERROR/ABORT` → `RUN_ERROR`; `RUN_STARTED` on send;
+  optional `STEP_*` per gen phase.
+
+**Exit:** seed prompt streams narration + paints a map and city markers progressively.
+
+---
+
+## Phase 2 — Entities + generative UI + async assets
+
+Goal: **factions, timeline, city dossiers render; sigils fill in asynchronously.**
+
+- **2.1 `schema.py` (extend)** — `factions`, `npcs`, `timeline`, `secrets`, `branches`, `assets`.
+- **2.2 Components** — `FactionCard.tsx`, `Timeline.tsx`, `CityDossier.tsx` (open on
+  `ui.selectedEntity`); all pure functions of `WorldState`.
+- **2.3 `assets.py`** — two-phase assets: `commit_world_patch` writes `{status:"pending", jobId}`;
+  an `asyncio` worker drives a short **separate** Copilot sub-turn that writes/runs local code to
+  render an SVG under `$HOME/assets/`, then commits `{status:"ready", ref}` via the single writer,
+  bracketed in a synthetic `RUN_STARTED{runId:"asset:<jobId>"} → STATE_DELTA → RUN_FINISHED`.
+- **2.4 `agui/events.py` Activity** — `ACTIVITY_SNAPSHOT/DELTA` (role `"activity"`) for gen
+  progress + asset status; `ActivityStrip.tsx` renders chips; asset placeholder→fill animation.
+- **2.5 Reasoning (optional)** — `ASSISTANT_REASONING*` → `REASONING_MESSAGE_*`;
+  `ReasoningPanel.tsx`.
+
+**Exit:** entity panes populate; an `ACTIVITY` "rendering sigil" chip resolves into a filled card.
+
+---
+
+## Phase 3 — Interactivity + frontend tools + HITL
+
+Goal: **drag two factions → war → approve/edit/deny → state + animation.**
+
+- **3.1 `tools.py` UI tools** — `focus_entity`, `zoom_to_city`, `play_event_animation` as
+  `define_tool`s whose handlers emit AG-UI `TOOL_CALL_*` to the client and return immediately.
+- **3.2 `agui/pending.py` + `request_world_approval`** — a Futures registry keyed by
+  `toolCallId`; `request_world_approval(action, summary, payload, responseSchema)` emits the HITL
+  tool call and `await`s the Future (no lock held); inbound `tool_result` resolves it; `expiresAt`
+  timeout → `cancelled`.
+- **3.3 Frontend tools (local-only)** — `useCopilotAction` executors for focus/zoom/animate (never
+  re-registered as model tools); `ApprovalCard.tsx` via `renderAndWaitForResponse`
+  (approve / edit `editedArgs` / deny).
+- **3.4 Interactions** — drag faction→faction → `input "X attacks Y"`; click city → `focus_entity`;
+  border-redraw / status-change animations (`framer-motion`/Konva).
+- **3.5 Middleware** — `FilterToolCallsMiddleware` to hide internal UI/state tool calls from the
+  transcript; `runNextWithState` for chunk normalization.
+
+**Exit:** the war flow (design §6.3) works end to end, including approve-with-edits.
+
+---
+
+## Phase 4 — NPC personas
+
+Goal: **talk to an NPC who knows the world; reveals appear on the DM's timeline.**
+
+- **4.1 `tools.py`** — `begin_npc_dialogue(npcId)` / `end_npc_dialogue()`; persona mode stored on
+  the session/world; routes subsequent turns "in character as X, who knows `knows[]`."
+- **4.2 `skills/npc_actor/SKILL.md`** — persona discipline; reveal → `apply_world_patch` write-back
+  (secret → timeline entry visible to the DM).
+- **4.3 `NpcChat.tsx`** — side chat tab; opens from a city dossier/NPC reference; sends turns while
+  persona mode is active; closing calls `end_npc_dialogue`.
+
+**Exit:** an in-character conversation that mutates shared world state on reveal.
+
+---
+
+## Phase 5 — Interrupts + branching
+
+Goal: **branch a timeline; resolve an approval across a reconnect.**
+
+- **5.1 Terminal-interrupt HITL path** — alternate to the awaited tool: emit
+  `STATE_SNAPSHOT`+`MESSAGES_SNAPSHOT` then `RUN_FINISHED{outcome:interrupt}`; handle inbound
+  `resume[]` and re-invoke, emitting `TOOL_CALL_RESULT` for tool-bound interrupts (design §7).
+- **5.2 Branching** — `branches[]` + `meta.activeBranchId`; `branch_timeline(eventId)` /
+  `switch_branch(branchId)` tools; timeline entries carry `branchId`.
+- **5.3 Frontend** — branch toggle UI (canon vs what-if); reconnect (`resumeFromSeq`) replays ring
+  buffer or full snapshot; resume a pending interrupt after reload.
+
+**Exit:** create a what-if branch and toggle; an approval issued, disconnect, reconnect, resolve.
+
+---
+
+## Phase 6 — Persistence polish + export + deploy
+
+Goal: **export a campaign book; resume a world later; ship it.**
+
+- **6.1 `export_world(format)`** — flatten the store to a Markdown campaign book / JSON artifact;
+  `web/` export button + download.
+- **6.2 Cross-world memory** — lean on Copilot SDK session continuity / memory so the agent
+  recalls DM style across worlds (design §D-memory); document the boundary.
+- **6.3 Reconnect/resume polish** — `resumeFromSeq` correctness, gap → snapshot, `worldHash` check;
+  graceful WS reconnect in `aguiWsTransport.ts`.
+- **6.4 Deploy + docs** — `azd up`; hosted smoke test (seed → map → war → export); top-level
+  `README.md` with run/deploy and a short demo script.
+
+**Exit:** v1 is shippable — the full "co-author a living world" story, hosted on Foundry.
+
+---
+
+## Cross-cutting tasks (do alongside, not at the end)
+
+- **Tests (`server/tests/`)** — unit: `commit.py` (valid/invalid ops, seq/hash, ring buffer),
+  `translate.py` (event mapping table), `schema.py` (round-trip). Light integration: a scripted
+  session that emits N patches → assert N `STATE_DELTA`s.
+- **Observability** — keep the AppInsights wiring from the sample; structured logs around
+  `commit_world_patch`, pending-tool resolution, asset jobs.
+- **`.env.example`** — `FOUNDRY_PROJECT_ENDPOINT`, `AZURE_AI_MODEL_DEPLOYMENT_NAME`, `AZURE_CLIENT_ID`.
+- **Error UX** — `RUN_ERROR` surfaced in the UI; patch-rejection retry loop is invisible to the user.
+
+---
+
+## Sequencing & dependencies
+
+`Phase 0` gates everything. `1 → 2 → 3` are linear (interactions need entities). `4` and `5`
+both depend on `3`; `6` depends on `4` + `5`. Within a phase, server schema/commit work precedes
+the matching `web/` component. The vertical slice (0 → 1) is the first demoable artifact; ship
+nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
+
+*Plan v1 — 2026-06-09. Pair with `atlas-design.md` (the how) and `atlas-plan.md` (the why).*
+
+---
+
+## Progress log
+
+- **Phase 0 — DONE** (verified live in browser): invocations host + `/invocations_ws`, Copilot
+  session (`session_id==worldId`), `apply_world_patch`/`get_world_snapshot` tools, WorldStore +
+  single-writer commit, custom AG-UI WS client, live page. Round-trip proven: prompt →
+  `apply_world_patch` → `STATE_DELTA` → live UI; durable resume confirmed.
+- **Phase 1 — DONE** (compiles + 7/7 unit tests + web build): Pydantic `World` schema +
+  `validate_patch`; full RFC-6902 commit with self-describing deltas (carry `meta.lastPatchSeq`/
+  `worldHash`) and validation-error-as-tool-failure; per-turn world digest; Konva `MapCanvas`
+  with biome palette; worldcraft skill hardened for map quality. Two Phase-0 cosmetic issues
+  fixed: client `meta.lastPatchSeq` sync, and server-authoritative worldId reconciliation
+  (`world_joined` custom event).
+- **Next:** Phase 2 (entities + generative UI + async assets).
