@@ -42,6 +42,17 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
   const stageW = gridW * pixelSize;
   const stageH = gridH * pixelSize;
 
+  // Cheap content signatures so the heavy element arrays only rebuild when the map/cities
+  // actually change — not on every narration chunk (which also re-renders this component).
+  const tilesSig = useMemo(
+    () => tiles.map((t) => `${t.x},${t.y},${t.biome ?? ""}`).join("|"),
+    [tiles]
+  );
+  const citiesSig = useMemo(
+    () => cities.map((c) => `${c.id ?? ""}:${c.name ?? ""}:${c.status ?? ""}`).join("|"),
+    [cities]
+  );
+
   const tileEls = useMemo(
     () =>
       tiles.map((t, i) => (
@@ -54,13 +65,17 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
           fill={biomeColor(t.biome)}
           stroke="rgba(0,0,0,0.08)"
           strokeWidth={1}
+          perfectDrawEnabled={false}
           onMouseEnter={() =>
-            setHover(`${t.biome ?? "?"}${t.landmark ? " · " + t.landmark : ""} (${t.x},${t.y})`)
+            setHover(
+              `${t.biome ?? "?"}${t.region ? " · " + t.region : ""}${t.landmark ? " · " + t.landmark : ""} (${t.x},${t.y})`
+            )
           }
           onMouseLeave={() => setHover(null)}
         />
       )),
-    [tiles, pixelSize]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tilesSig, pixelSize]
   );
 
   const cityEls = useMemo(
@@ -76,8 +91,8 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
             onMouseEnter={() => setHover(`${c.name ?? "city"}${c.status ? " — " + c.status : ""}`)}
             onMouseLeave={() => setHover(null)}
           >
-            <Circle x={cx} y={cy} radius={pixelSize * 0.22} fill="#fff" stroke="#0f172a" strokeWidth={2} />
-            <Circle x={cx} y={cy} radius={pixelSize * 0.1} fill="#0f172a" />
+            <Circle x={cx} y={cy} radius={pixelSize * 0.22} fill="#fff" stroke="#0f172a" strokeWidth={2} perfectDrawEnabled={false} />
+            <Circle x={cx} y={cy} radius={pixelSize * 0.1} fill="#0f172a" perfectDrawEnabled={false} />
             <Text
               x={cx - pixelSize}
               y={cy + pixelSize * 0.28}
@@ -91,7 +106,8 @@ export default function MapCanvas({ width, height, tiles, cities, pixelSize = 46
           </Group>
         );
       }),
-    [cities, pixelSize]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [citiesSig, pixelSize]
   );
 
   if (!tiles.length) {

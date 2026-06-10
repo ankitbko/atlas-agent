@@ -9,6 +9,7 @@
 import { applyPatch, type Operation } from "fast-json-patch";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AtlasClient, ConnectionStatus, defaultWsUrl } from "./aguiWsClient";
+import type { Activity } from "@/components/ActivityStrip";
 
 export type World = Record<string, any>;
 
@@ -28,6 +29,8 @@ export function useAtlasWorld() {
   const [running, setRunning] = useState(false);
   const [world, setWorld] = useState<World | null>(null);
   const [narration, setNarration] = useState("");
+  const [reasoning, setReasoning] = useState("");
+  const [activities, setActivities] = useState<Activity[]>([]);
   const [worldId, setWorldId] = useState("");
   const [joinedWorldId, setJoinedWorldId] = useState("");
   const clientRef = useRef<AtlasClient | null>(null);
@@ -54,14 +57,38 @@ export function useAtlasWorld() {
           break;
         case "STATE_DELTA":
           setWorld((prev) =>
-            prev ? applyPatch(structuredClone(prev), ev.delta as Operation[], false, false).newDocument : prev
+            prev
+              ? // mutateDocument=false → applyPatch returns a fresh doc without touching prev,
+                // so no redundant structuredClone needed.
+                (applyPatch(prev, ev.delta as Operation[], false, false).newDocument as World)
+              : prev
           );
           break;
         case "TEXT_MESSAGE_CHUNK":
           setNarration((prev) => prev + (ev.delta ?? ""));
           break;
+        case "REASONING_MESSAGE_CHUNK":
+          setReasoning((prev) => prev + (ev.delta ?? ""));
+          break;
+        case "ACTIVITY_SNAPSHOT":
+          setActivities((prev) => {
+            const next = prev.filter((a) => a.messageId !== ev.messageId);
+            next.push({ messageId: ev.messageId, activityType: ev.activityType, content: ev.content ?? {} });
+            return next;
+          });
+          break;
+        case "ACTIVITY_DELTA":
+          setActivities((prev) =>
+            prev.map((a) =>
+              a.messageId === ev.messageId
+                ? { ...a, content: applyPatch(structuredClone(a.content), (ev.patch ?? []) as Operation[], false, false).newDocument }
+                : a
+            )
+          );
+          break;
         case "RUN_STARTED":
           setNarration("");
+          setReasoning("");
           setRunning(true);
           break;
         case "RUN_FINISHED":
@@ -90,6 +117,8 @@ export function useAtlasWorld() {
     running,
     world,
     narration,
+    reasoning,
+    activities,
     sendInput,
   };
 }

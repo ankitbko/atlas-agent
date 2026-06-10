@@ -19,6 +19,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import events
 from .translate import Translator
+from ..assets import maybe_render_sigils
 from ..digest import wrap_turn_input
 from ..runtime import Connection, runtime
 from ..session import ensure_session
@@ -128,3 +129,7 @@ async def _run_turn(text: str, conn: Connection) -> None:
         unsubscribe()
 
     conn.emit(events.run_finished(thread_id, run_id))
+
+    # After the turn, auto-render sigils for any new factions (two-phase async assets).
+    if runtime.store is not None:
+        await maybe_render_sigils(runtime.store, conn.emit)

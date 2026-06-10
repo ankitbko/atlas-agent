@@ -253,3 +253,13 @@ nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
   fixed: client `meta.lastPatchSeq` sync, and server-authoritative worldId reconciliation
   (`world_joined` custom event).
 - **Next:** Phase 2 (entities + generative UI + async assets).
+- **Phase 2 — DONE** (server imports + web build clean): entity TS types; **FactionCard**
+  (with sigil placeholder→fill), **Timeline**, **CityDossier** (slide-in, ruler + residents);
+  **ActivityStrip** (ACTIVITY_SNAPSHOT/DELTA chips); reasoning passthrough (REASONING_* →
+  collapsible panel); **async asset worker** (`assets.py`) that auto-renders a procedural SVG
+  sigil per faction as a two-phase asset (pending→rendering→ready) inside its own synthetic
+  asset run, triggered after each turn. Page now a 3-column entity layout (factions · map ·
+  timeline) + narration/state. Render efficiency hardened (no double-clone, signature-memoized
+  Konva elements). New tests: `tests/ws_roundtrip.mjs`, `tests/ws_phase2_assets.mjs`.
+- **Phase 2 verified live** (PASS): faction add → synthetic asset run + ASSET activity + sigil pending→ready (452-byte SVG) against the running agent.
+- **Next:** Phase 3 (interactivity + frontend tools + HITL).
