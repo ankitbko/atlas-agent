@@ -20,9 +20,11 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from . import events
 from .translate import Translator
 from ..assets import maybe_render_sigils
+from ..commit import commit_world_patch
 from ..digest import wrap_turn_input
 from .. import persona
-from ..runtime import Connection, runtime
+from .. import branch
+from ..runtime import Connection, runtime, trace
 from ..session import ensure_session
 from ..world_store import WorldStore
 
@@ -89,6 +91,18 @@ async def _dispatch(frame: dict, conn: Connection) -> None:
     elif kind == "end_npc_dialogue":
         persona.end()
         conn.emit(events.custom("npc_dialogue", {"active": False}))
+    elif kind == "branch_timeline":
+        # Instant fork (no model turn): create a what-if branch and make it live.
+        result = await branch.create_branch(frame.get("label", ""), frame.get("fromEventId") or None)
+        if result.get("ok"):
+            conn.emit(events.custom("branch_changed", {
+                "activeBranchId": result.get("branchId"), "created": True, "label": result.get("label"),
+            }))
+    elif kind == "switch_branch":
+        # Instant branch switch (no model turn) — pure view/state change.
+        result = await branch.switch_branch(frame.get("branchId", ""))
+        if result.get("ok"):
+            conn.emit(events.custom("branch_changed", {"activeBranchId": frame.get("branchId")}))
     elif kind == "resume":
         logger.info("resume frame received (Phase 5 not yet implemented)")
     else:
@@ -122,15 +136,18 @@ async def _on_hello(frame: dict, conn: Connection) -> None:
 async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) -> None:
     """Out-of-character bookkeeping pass after an NPC reply (Phase 4 reveal write-back).
 
-    Runs in the same session, inside the turn lock, before ``run_finished``. We deliberately do NOT
-    forward its assistant text/reasoning to the client — only its tool side effects matter (the
-    ``apply_world_patch`` handler emits ``STATE_DELTA`` directly via the runtime). This is what makes
-    secret reveals and oaths land in the timeline reliably without polluting the NPC chat.
+    Runs in the same session, inside the turn lock, before ``run_finished``. The scribe model only
+    returns a small JSON verdict (which held secrets the reply revealed + an optional timeline
+    entry); the WRITE is then applied deterministically in code via ``commit_world_patch``. We do
+    not rely on the model to call ``apply_world_patch`` — that proved unreliable (it kept choosing
+    "no change"). Its assistant text is captured for parsing but never forwarded to the client.
     """
-    if runtime.session is None:
+    if runtime.session is None or runtime.store is None:
         return
     prompt = persona.scribe_prompt(npc, user_text, reply)
+    trace(f"scribe_pass START npc={npc.get('id')} reply_len={len(reply)}")
     done = asyncio.Event()
+    parts: list[str] = []
 
     def on_event(event) -> None:
         t = getattr(event, "type", None)
@@ -139,8 +156,11 @@ async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) 
             SessionEventType.SESSION_ERROR,
         ):
             done.set()
-        # All other events (assistant text/reasoning) are intentionally ignored — the scribe speaks
-        # only through state changes, which the tool handlers emit on their own.
+        elif SessionEventType is not None and t == SessionEventType.ASSISTANT_MESSAGE_DELTA:
+            delta = getattr(getattr(event, "data", None), "delta_content", "") or ""
+            if delta:
+                parts.append(delta)
+        # Reasoning/other events are ignored — the scribe communicates only via its JSON verdict.
 
     unsubscribe = runtime.session.on(on_event)
     try:
@@ -149,8 +169,24 @@ async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) 
             await asyncio.wait_for(done.wait(), timeout=_TURN_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.warning("scribe pass timed out for npc %s", npc.get("id"))
+            trace(f"scribe_pass TIMEOUT npc={npc.get('id')}")
+            return
     finally:
         unsubscribe()
+
+    raw = "".join(parts).strip()
+    trace(f"scribe_pass verdict npc={npc.get('id')} raw={raw[:240]!r}")
+    parsed = persona.parse_scribe_json(raw)
+    if not parsed:
+        trace("scribe_pass parse FAILED — no ops")
+        return
+    ops = persona.build_reveal_ops(npc, parsed)
+    if ops:
+        trace(f"scribe_pass applying ops={ops}")
+        receipt = await commit_world_patch(runtime.store, ops, conn.emit)
+        trace(f"scribe_pass commit receipt={receipt}")
+    else:
+        trace("scribe_pass no-op (nothing to record)")
 
 
 async def _run_turn(text: str, conn: Connection) -> None:
@@ -220,6 +256,7 @@ async def _run_turn(text: str, conn: Connection) -> None:
         # the client, landing before run_finished so the UI updates within this run.
         if active_persona is not None:
             reply_text = "".join(reply_parts).strip()
+            trace(f"run_turn persona done npc={active_persona.get('id')} reply_len={len(reply_text)}; scribe={'yes' if reply_text else 'skip-empty'}")
             if reply_text:
                 await _scribe_pass(active_persona, text, reply_text, conn)
 

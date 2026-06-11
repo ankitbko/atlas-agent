@@ -83,6 +83,14 @@ export interface Asset {
   [k: string]: unknown;
 }
 
+export interface Branch {
+  id: string;
+  label?: string;
+  parentBranchId?: string | null;
+  forkedFromEventId?: string;
+  [k: string]: unknown;
+}
+
 export interface World {
   schemaVersion?: number;
   world?: {
@@ -99,6 +107,7 @@ export interface World {
   npcs?: Npc[];
   timeline?: TimelineEvent[];
   secrets?: Secret[];
+  branches?: Branch[];
   assets?: Asset[];
   meta?: { activeBranchId?: string; lastPatchSeq?: number; worldHash?: string };
   [k: string]: unknown;
@@ -142,4 +151,31 @@ export function toText(v: unknown): string {
 export function toTextList(v: unknown): string[] {
   if (!Array.isArray(v)) return [];
   return v.map(toText).filter(Boolean);
+}
+
+// ── Branching (Phase 5) ──────────────────────────────────────────────────────
+// The set of branch ids visible from `activeId`: the active branch plus all of its ancestors up to
+// the root ("main"). An event is visible if it has no branchId (legacy/canon) or its branchId is in
+// this lineage — so a what-if view shows canon-up-to-the-fork plus the what-if's own events, while
+// hiding sibling branches.
+export function branchLineage(branches: Branch[], activeId?: string): Set<string> {
+  const byId = new Map((branches ?? []).map((b) => [b.id, b]));
+  const set = new Set<string>();
+  let cur: string | null | undefined = activeId ?? "main";
+  while (cur && !set.has(cur)) {
+    set.add(cur);
+    cur = byId.get(cur)?.parentBranchId ?? null;
+  }
+  return set;
+}
+
+export function activeBranchId(world: World | null): string {
+  return world?.meta?.activeBranchId ?? "main";
+}
+
+export function visibleTimeline(world: World | null): TimelineEvent[] {
+  if (!world) return [];
+  const events = world.timeline ?? [];
+  const lineage = branchLineage(world.branches ?? [], activeBranchId(world));
+  return events.filter((e) => !e.branchId || lineage.has(e.branchId));
 }

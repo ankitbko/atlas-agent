@@ -88,6 +88,14 @@ export class AtlasClient {
     this.send({ type: "end_npc_dialogue" });
   }
 
+  forkTimeline(label: string, fromEventId?: string) {
+    this.send({ type: "branch_timeline", label, fromEventId });
+  }
+
+  switchBranch(branchId: string) {
+    this.send({ type: "switch_branch", branchId });
+  }
+
   onEvent(l: Listener) {
     this.listeners.add(l);
     return () => this.listeners.delete(l);

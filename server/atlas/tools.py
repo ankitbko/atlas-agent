@@ -16,7 +16,7 @@ from copilot.tools import ToolInvocation, Tool
 
 from .agui import events
 from .commit import commit_world_patch
-from .runtime import runtime
+from .runtime import runtime, trace
 
 
 class ApplyWorldPatchParams(BaseModel):
@@ -58,13 +58,28 @@ class NpcDialogueParams(BaseModel):
     npcId: str = Field(description="The id of the NPC to speak as (npc_*).")
 
 
+class BranchTimelineParams(BaseModel):
+    label: str = Field("", description="Short name for the what-if branch, e.g. 'If the war never happened'.")
+    fromEventId: str = Field("", description="Optional timeline event id (evt_*) this branch forks from.")
+
+
+class SwitchBranchParams(BaseModel):
+    branchId: str = Field(description="The branch id to make live ('main' for canon, or branch_*).")
+
+
 _APPROVAL_TIMEOUT_S = 120.0  # cap below the runtime tool-call ceiling (R7); see Phase-0 spike.
 
 
 async def _apply_world_patch(params: ApplyWorldPatchParams, inv: ToolInvocation) -> str:
     if runtime.store is None:
         return json.dumps({"ok": False, "error": "no active world"})
+    try:
+        paths = [getattr(o, "path", None) or (o.get("path") if isinstance(o, dict) else None) for o in (params.ops or [])]
+    except Exception:
+        paths = []
+    trace(f"apply_world_patch called ops={len(params.ops or [])} paths={paths}")
     receipt = await commit_world_patch(runtime.store, params.ops, runtime.emit)
+    trace(f"apply_world_patch receipt={receipt}")
     return json.dumps(receipt)
 
 
@@ -140,6 +155,24 @@ async def _end_npc_dialogue(params: GetWorldSnapshotParams, inv: ToolInvocation)
     return json.dumps({"ok": True})
 
 
+async def _branch_timeline(params: BranchTimelineParams, inv: ToolInvocation) -> str:
+    from . import branch
+    result = await branch.create_branch(params.label, params.fromEventId or None)
+    if result.get("ok"):
+        runtime.emit(events.custom("branch_changed", {
+            "activeBranchId": result.get("branchId"), "created": True, "label": result.get("label"),
+        }))
+    return json.dumps(result)
+
+
+async def _switch_branch(params: SwitchBranchParams, inv: ToolInvocation) -> str:
+    from . import branch
+    result = await branch.switch_branch(params.branchId)
+    if result.get("ok"):
+        runtime.emit(events.custom("branch_changed", {"activeBranchId": params.branchId}))
+    return json.dumps(result)
+
+
 def build_tools() -> list[Tool]:
     """The Atlas tool catalog registered at session creation."""
     return [
@@ -212,6 +245,29 @@ def build_tools() -> list[Tool]:
             description="Stop speaking as an NPC and return to narrating as the game master.",
             handler=_end_npc_dialogue,
             params_type=GetWorldSnapshotParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "branch_timeline",
+            description=(
+                "Fork a NEW what-if branch of history from the current point and make it live. Use "
+                "when the user explores an alternate path ('what if the siege had failed?'). "
+                "Timeline events you add afterwards belong to this branch until you switch_branch "
+                "back. Returns the new branchId."
+            ),
+            handler=_branch_timeline,
+            params_type=BranchTimelineParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "switch_branch",
+            description=(
+                "Make an existing branch live — 'main' for canon, or a branch_* id for a what-if. "
+                "New timeline events then belong to that branch. Use to jump between canon and an "
+                "alternate history."
+            ),
+            handler=_switch_branch,
+            params_type=SwitchBranchParams,
             skip_permission=True,
         ),
     ]

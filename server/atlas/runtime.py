@@ -9,10 +9,28 @@ session — reach the live connection through ``runtime`` to read state and emit
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from typing import Any
 
 from .agui.pending import PendingRegistry
 from .world_store import WorldStore
+
+
+# Lightweight opt-in file trace, useful for diagnosing turn/scribe flow when the agent runs in a
+# foreground terminal we can't tail. Enabled by default to a temp file; set ATLAS_TRACE=0 to disable.
+_TRACE_PATH = os.environ.get("ATLAS_TRACE_PATH", "/tmp/atlas_scribe.log")
+_TRACE_ON = os.environ.get("ATLAS_TRACE", "1") != "0"
+
+
+def trace(msg: str) -> None:
+    if not _TRACE_ON:
+        return
+    try:
+        with open(_TRACE_PATH, "a") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 
 class Connection:

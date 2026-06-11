@@ -26,3 +26,15 @@ body {
     transform: rotate(360deg);
   }
 }
+
+/* Timeline fork affordance: dim until the row is hovered (Phase 5 branching). */
+.atlas-tl-fork {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.atlas-tl-row:hover .atlas-tl-fork {
+  opacity: 1;
+}
+.atlas-tl-fork:hover {
+  color: #b45309 !important;
+}

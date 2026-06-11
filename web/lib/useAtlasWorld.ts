@@ -251,6 +251,14 @@ export function useAtlasWorld() {
     clientRef.current?.sendInput(t);
   }, []);
 
+  const forkTimeline = useCallback((label: string, fromEventId?: string) => {
+    clientRef.current?.forkTimeline(label, fromEventId);
+  }, []);
+
+  const switchBranch = useCallback((branchId: string) => {
+    clientRef.current?.switchBranch(branchId);
+  }, []);
+
   return {
     worldId: joinedWorldId || worldId,
     status,
@@ -270,6 +278,8 @@ export function useAtlasWorld() {
     beginNpcDialogue,
     endNpcDialogue,
     sendNpcMessage,
+    forkTimeline,
+    switchBranch,
     sendInput,
   };
 }

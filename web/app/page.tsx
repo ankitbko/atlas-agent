@@ -6,11 +6,12 @@ import { useAtlasWorld } from "@/lib/useAtlasWorld";
 import ActivityStrip from "@/components/ActivityStrip";
 import FactionCard from "@/components/FactionCard";
 import Timeline from "@/components/Timeline";
+import BranchBar from "@/components/BranchBar";
 import CityDossier from "@/components/CityDossier";
 import ApprovalCard from "@/components/ApprovalCard";
 import NpcChat from "@/components/NpcChat";
 import Markdown from "@/components/Markdown";
-import { assetForOwner, cityById, toText, type City } from "@/lib/worldTypes";
+import { assetForOwner, cityById, toText, visibleTimeline, activeBranchId as activeBranchOf, type City } from "@/lib/worldTypes";
 import { factionColor, citiesOfFaction } from "@/lib/factionColors";
 
 const MapCanvas = dynamic(() => import("@/components/MapCanvas"), { ssr: false });
@@ -66,6 +67,8 @@ export default function Page() {
     beginNpcDialogue,
     endNpcDialogue,
     sendNpcMessage,
+    forkTimeline,
+    switchBranch,
     sendInput,
   } = useAtlasWorld();
   const [text, setText] = useState("");
@@ -80,6 +83,15 @@ export default function Page() {
     sendInput(t);
     setText("");
   };
+
+  // Fork a what-if branch from a specific timeline event, naming it after that moment.
+  const forkFromEvent = (eventId: string) => {
+    const ev = (world?.timeline ?? []).find((e: any) => e.id === eventId);
+    const title = ev ? toText(ev.title) : "";
+    forkTimeline(title ? `What if: ${title}` : "What-if", eventId);
+  };
+  const branches = world?.branches ?? [];
+  const activeBranch = activeBranchOf(world);
 
   // React to agent-driven UI tools. Process the WHOLE queue each render so no command is lost
   // when several arrive in one turn (e.g. focus + zoom + play_event_animation during a war).
@@ -383,6 +395,12 @@ export default function Page() {
 
           <div>
             <h2 style={sectionTitle}>Timeline</h2>
+            <BranchBar
+              branches={branches}
+              activeId={activeBranch}
+              onSwitch={switchBranch}
+              onFork={(label) => forkTimeline(label)}
+            />
             <div
               style={{
                 maxHeight: 320,
@@ -390,10 +408,14 @@ export default function Page() {
                 padding: "10px 12px",
                 borderRadius: 10,
                 background: "#fff",
-                border: "1px solid #e2e8f0",
+                border: activeBranch !== "main" ? "1px solid #fcd34d" : "1px solid #e2e8f0",
               }}
             >
-              <Timeline events={world?.timeline ?? []} />
+              <Timeline
+                events={visibleTimeline(world)}
+                activeBranchId={activeBranch}
+                onFork={forkFromEvent}
+              />
             </div>
           </div>
         </aside>

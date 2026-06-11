@@ -69,6 +69,13 @@ class WorldStore:
     def world_hash(self) -> str:
         return str(self._world["meta"]["worldHash"])
 
+    @property
+    def active_branch_id(self) -> str:
+        return str(self._world.get("meta", {}).get("activeBranchId", "main"))
+
+    def branch_ids(self) -> set[str]:
+        return {b.get("id") for b in self._world.get("branches", []) or [] if b.get("id")}
+
     def deltas_since(self, seq: int) -> list[tuple[int, list[dict]]] | None:
         """Return buffered deltas with ``s > seq`` in order, or None if ``seq`` is too old."""
         if not self._ring or self._ring[0][0] > seq + 1:
@@ -76,14 +83,16 @@ class WorldStore:
         return [(s, ops) for (s, ops) in self._ring if s > seq]
 
     # ── mutation (single entry point; callers hold logic in commit.py) ────────
-    def apply(self, ops: list[dict]) -> tuple[int, list[dict]]:
+    def apply(self, ops: list[dict], allow_meta: bool = False) -> tuple[int, list[dict]]:
         """Validate + apply RFC-6902 ops, bump seq/hash, persist, buffer.
 
         Returns ``(seq, effective_ops)`` where ``effective_ops`` is the caller's ops plus the
         server-owned ``meta`` updates, so the emitted delta is self-describing and the client's
         ``meta.lastPatchSeq`` / ``worldHash`` stay in sync. Caller holds ``store_lock``.
+
+        ``allow_meta`` permits trusted server commits to write ``/meta`` (branch switching).
         """
-        validate_patch(ops)
+        validate_patch(ops, allow_meta=allow_meta)
         self._world = jsonpatch.JsonPatch(ops).apply(self._world, in_place=False)
         seq = self.seq + 1
         self._world["meta"]["lastPatchSeq"] = seq

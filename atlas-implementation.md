@@ -283,3 +283,28 @@ nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
   `npcDialogue`/`npcMessages`/`npcStreaming` and routes NPC-run text into the transcript. New
   test: `tests/ws_phase4_npc.mjs`. Also added markdown rendering for narration (react-markdown).
 - **Next:** Phase 5 (interrupts + branching) / Phase 6 (export + deploy).
+- **Phase 4 reveal write-back — FIXED & verified live** (PASS): NPC secret reveals now land in
+  the world reliably. Root problem: a single persona turn asked the model to BOTH roleplay AND
+  call `apply_world_patch` — it either refused (adversarial wrap) or skipped the tool ("no change").
+  Final design = **two-phase NPC turn**: (1) persona turn is *pure dialogue* (no tool pressure);
+  (2) a separate **scribe pass** runs after it, out of character. The scribe model returns only a
+  small JSON verdict (`{"revealed_secret_ids":[...],"timeline":{...}|null}`) over the secrets the
+  NPC *holds* (looked up via `secret.holders`/`npc.knows`), and the **write is applied
+  deterministically in code** via `commit_world_patch` — never relying on the model to emit a tool
+  call. `build_reveal_ops` flips `secrets/<i>/knownToUsers` to include `"player"` and always
+  appends a timeline event (synthesized if the model omitted one). Verified: Yseld → secret_001
+  `knownToUsers null→["player"]` + timeline entry "Yseld Reveals the Empty Sound", persisted to
+  world.json (seq 30). File trace at `/tmp/atlas_scribe.log` (gated by `ATLAS_TRACE`).
+- **Next:** Phase 5 (interrupts + branching) / Phase 6 (export + deploy).
+- **Phase 5.2 Branching — DONE & verified live (PASS):** canon vs.
+  what-if timelines. Server: `branch.py` (`create_branch`/`switch_branch`) + `branch_timeline`/
+  `switch_branch` as BOTH model tools AND instant control frames (dual path like npc_dialogue);
+  `validate_patch(allow_meta=)` + `WorldStore.apply(allow_meta=)` let trusted server commits write
+  `/meta/activeBranchId`; `commit._stamp_branch` server-stamps the active branchId onto every new
+  timeline event (model stays out of branch bookkeeping). Schema scaffolding (`branches[]`,
+  `meta.activeBranchId`) already existed. Frontend: `BranchBar` (Canon/what-if chips, active
+  highlighted, ＋Fork), `Timeline` marks what-if events amber + per-event "⑂ fork", hook exposes
+  `forkTimeline`/`switchBranch`, `visibleTimeline()` filters by branch lineage (active + ancestors).
+  Offline unit test PASS (stamping, fork, switch, unknown-branch reject). New test:
+  `tests/ws_phase5_branch.mjs`. Deferred: 5.1 terminal-interrupt durable-approval path.
+- **Next:** Phase 5.2 live verification, then 5.1 (terminal interrupts) or Phase 6.

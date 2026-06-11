@@ -138,10 +138,18 @@ def _root_of(path: str) -> str:
     return path.lstrip("/").split("/", 1)[0] if path and path != "/" else ""
 
 
-def validate_patch(ops: Any) -> list[dict]:
-    """Validate a list of RFC-6902 ops. Returns the ops unchanged or raises ``PatchError``."""
+def validate_patch(ops: Any, allow_meta: bool = False) -> list[dict]:
+    """Validate a list of RFC-6902 ops. Returns the ops unchanged or raises ``PatchError``.
+
+    ``meta`` and ``schemaVersion`` are server-owned and rejected for model-driven patches. Set
+    ``allow_meta=True`` for trusted server-side commits (e.g. branch switching writes
+    ``/meta/activeBranchId``) — ``schemaVersion`` stays read-only either way.
+    """
     if not isinstance(ops, list) or not ops:
         raise PatchError("patch must be a non-empty list of operations")
+
+    protected = _PROTECTED_ROOTS if not allow_meta else {"schemaVersion"}
+    mutable = _MUTABLE_ROOTS | ({"meta"} if allow_meta else set())
 
     for i, op in enumerate(ops):
         if not isinstance(op, dict):
@@ -153,9 +161,9 @@ def validate_patch(ops: Any) -> list[dict]:
         if not isinstance(path, str) or not path.startswith("/"):
             raise PatchError(f"op[{i}].path must be a JSON Pointer string")
         root = _root_of(path)
-        if root in _PROTECTED_ROOTS:
+        if root in protected:
             raise PatchError(f"op[{i}] targets server-owned '/{root}' which is read-only")
-        if root not in _MUTABLE_ROOTS:
+        if root not in mutable:
             raise PatchError(f"op[{i}] targets unknown root '/{root}'")
         if kind in ("add", "replace", "test") and "value" not in op:
             raise PatchError(f"op[{i}].{kind} requires a 'value'")
@@ -163,6 +171,6 @@ def validate_patch(ops: Any) -> list[dict]:
             frm = op.get("from")
             if not isinstance(frm, str) or not frm.startswith("/"):
                 raise PatchError(f"op[{i}].{kind} requires a 'from' JSON Pointer")
-            if _root_of(frm) in _PROTECTED_ROOTS:
+            if _root_of(frm) in protected:
                 raise PatchError(f"op[{i}].{kind} 'from' targets server-owned root")
     return ops
