@@ -14,7 +14,7 @@ function next(){
 }
 ws.onopen=()=>ws.send(JSON.stringify({type:"hello",worldId:"world_branch"}));
 ws.onmessage=(ev)=>{const e=JSON.parse(ev.data);
- if(e.type==="STATE_SNAPSHOT"){world=e.snapshot; next();}
+ if(e.type==="STATE_SNAPSHOT"){world=e.snapshot; if(step===0) next();}
  else if(e.type==="STATE_DELTA"){if(world)world=apply(world,e.delta);}
  else if(e.type==="CUSTOM"&&e.name==="branch_changed"){
    if(step===1){ createdId=e.value.activeBranchId; results.created=createdId;

@@ -308,3 +308,25 @@ nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
   Offline unit test PASS (stamping, fork, switch, unknown-branch reject). New test:
   `tests/ws_phase5_branch.mjs`. Deferred: 5.1 terminal-interrupt durable-approval path.
 - **Next:** Phase 5.2 live verification, then 5.1 (terminal interrupts) or Phase 6.
+- **Phase 5.2 Branching upgraded to TRUE divergence (Level A+B) — server verified offline:**
+  branches are now genuinely divergent worlds, not just timeline tags. `WorldStore` keeps the active
+  branch's full doc in `_world` and inactive branches' content (CONTENT_KEYS = world/map/cities/
+  factions/npcs/timeline/secrets/assets) in `_stash`; `create_branch` deep-copies current content
+  (forward divergence — fork captures the present, not a historical rewind), `set_active_branch`
+  swaps live content; `branches[]`/`meta` stay global so seq is monotonic. Fork/switch replace the
+  whole world → emit full `STATE_SNAPSHOT` + clear the ring (post-switch reconnect → full snapshot).
+  On-disk format bumped to v2 `{_atlas_version, active, stash}` with legacy fallback (existing
+  world.json upgrades on next write). Level B: `digest.build_digest` injects a WHAT-IF banner when
+  off-canon so the agent narrates the right branch (cheap alternative to forking the session/Level
+  C, which we intentionally skipped — its only gain is prose-bleed prevention at high cost). Mutations
+  on a what-if no longer bleed into canon. Tests: `tests/branch_divergence.py` (offline, 6 asserts
+  PASS), `tests/ws_phase5_branch.mjs` updated for snapshot-on-switch. Frontend unchanged (hook already
+  replaces world on STATE_SNAPSHOT). Deferred: 5.1 terminal interrupts; Level C (session-per-branch).
+- **Next:** live WS verification of branching after restart; then 5.1 or Phase 6.
+- **Branching fix — fork-from-event now truncates the timeline (chronological + insertion-index
+  tiebreak):** previously `fromEventId` was only a label; forking copied the whole timeline. Now
+  `WorldStore._truncate_timeline_at` keeps events up to & including the fork event using
+  `(year, arrayIndex)` ordering (year alone is NOT a valid key — same-year ties resolved by
+  insertion order). Canon retains its full timeline. CAVEAT: only the timeline is rewound; non-
+  timeline state (cities/factions/npcs) still reflects the present (true state-rewind would need
+  event-sourcing). Test `tests/branch_divergence.py` extended (9 asserts incl. same-year case) PASS.

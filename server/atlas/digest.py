@@ -24,9 +24,22 @@ def build_digest(world: dict[str, Any]) -> str:
     tiles = world.get("map", {}).get("tiles", [])
 
     lines: list[str] = []
+    active_branch = meta.get("activeBranchId", "main")
     lines.append(
-        f"WORLD DIGEST (seq={meta.get('lastPatchSeq', 0)}, branch={meta.get('activeBranchId','main')})"
+        f"WORLD DIGEST (seq={meta.get('lastPatchSeq', 0)}, branch={active_branch})"
     )
+    if active_branch != "main":
+        branches = world.get("branches", []) or []
+        b = next((x for x in branches if x.get("id") == active_branch), {})
+        label = b.get("label") or active_branch
+        forked = b.get("forkedFromEventId")
+        seed = f" diverging around event {forked}" if forked else ""
+        lines.append(
+            f"- ALTERNATE TIMELINE: You are narrating a WHAT-IF branch \"{label}\"{seed}. This is a "
+            "separate, hypothetical history — events and changes here do NOT affect canon. Stay "
+            "consistent with THIS branch's state below; do not reintroduce canon-only events that "
+            "did not happen here."
+        )
     name = w.get("name") or "(unnamed)"
     lines.append(f"- World: {name} — genStatus={w.get('genStatus','seeding')}; "
                  f"tone={', '.join(w.get('tone', []) or []) or 'n/a'}")
