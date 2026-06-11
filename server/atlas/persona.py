@@ -62,32 +62,49 @@ def _npc_context(npc: dict[str, Any]) -> str:
 
 
 def wrap_persona_input(npc: dict[str, Any], user_text: str) -> str:
-    """Wrap a user message so the agent answers in character as ``npc``."""
+    """Wrap a user message so the agent answers in character as ``npc`` (pure dialogue).
+
+    The persona turn is roleplay only — no bookkeeping. Recording reveals back to the world is
+    handled afterwards by a separate, focused scribe pass (see ``scribe_prompt``). Keeping the two
+    jobs apart makes the roleplay natural and the state write-back reliable.
+    """
     ctx = _npc_context(npc)
     npc_id = npc.get("id", "")
-    # Known secret ids the agent can mark as revealed.
     knows = npc.get("knows", []) or []
-    knows_line = (
-        f"Secrets you hold (ids): {', '.join(knows)}. "
-        if knows
-        else "You hold no catalogued secrets, but may still reveal new facts. "
-    )
+    knows_line = f" Secrets you hold: {', '.join(knows)}." if knows else ""
     return (
-        "<persona>\n"
-        f"{ctx}\n"
-        "Stay fully in character. Reply in first person, in your own voice — do NOT narrate as a "
-        "game master, do NOT describe state changes in prose. Keep replies to a few sentences.\n"
-        "REVEAL RULE (important): you decide what to reveal — guard your secrets unless the moment "
-        "earns it. But IF your reply does reveal a secret, swear an oath, make a decision, form an "
-        "alliance, or state a new fact about the world, then you MUST call apply_world_patch IN THE "
-        "SAME TURN to record it. Never reveal something in your words without also recording it.\n"
-        f"{knows_line}"
-        "To record a reveal: add a timeline event "
-        '{ "op": "add", "path": "/timeline/-", "value": { "id": "evt_<unique>", "year": <plausible year>, '
-        '"title": "<short>", "summary": "<what was revealed/decided>" } }, and if it corresponds to a '
-        "known secret id, ALSO mark it revealed e.g. "
-        '{ "op": "add", "path": "/secrets/<index>/knownToUsers/-", "value": "player" }.\n'
-        f"You are {npc_id}.\n"
-        "</persona>\n\n"
-        f"The visitor says: {user_text}"
+        "You are roleplaying a character in a collaborative fiction game. Speak as this character.\n"
+        f"{ctx}{knows_line}\n"
+        "Reply in first person, in your own voice, in a few sentences. You choose what to share — "
+        "stay guarded or open up as the character would. Just speak; do not call any tools.\n"
+        f"(You are {npc_id}.)\n\n"
+        f"They say to you: {user_text}"
+    )
+
+
+def scribe_prompt(npc: dict[str, Any], user_text: str, reply: str) -> str:
+    """Bookkeeping pass run after a persona reply: record any genuine reveal to the world.
+
+    This runs OUT of character with a single job, so the model reliably calls ``apply_world_patch``
+    when (and only when) the exchange established something new. Its text output is suppressed by
+    the turn runner — only its state changes (timeline events, revealed secrets) reach the client.
+    """
+    name = npc.get("name", "the character")
+    npc_id = npc.get("id", "")
+    knows = npc.get("knows", []) or []
+    knows_line = f"{name}'s known secret ids: {', '.join(knows)}." if knows else "(No tracked secrets for this character.)"
+    return (
+        "[Story bookkeeping task — NOT roleplay. Be terse and mechanical.]\n"
+        f"In the unfolding story, the character {name} ({npc_id}) was asked: \"{user_text}\"\n"
+        f"{name} answered: \"{reply}\"\n\n"
+        "If this answer establishes something genuinely NEW and concrete in the world — a secret "
+        "spoken aloud, an oath sworn, a succession or leadership decision, an alliance formed or "
+        "broken, a betrayal, or a death — record it by calling apply_world_patch ONCE: append a "
+        'timeline event {"op":"add","path":"/timeline/-","value":{"id":"evt_<unique>","year":<a '
+        'plausible year>,"title":"<short title>","summary":"<one sentence>"}}.\n'
+        f"{knows_line} If the answer reveals one of those secrets to the player, also mark it known "
+        'in the same apply_world_patch call by setting that secret\'s knownToUsers to include '
+        '"player" (e.g. {"op":"add","path":"/secrets/<index>/knownToUsers","value":["player"]}).\n'
+        "If the answer is only mood, posturing, a refusal, or repeats what is already known, do NOT "
+        'call any tool — reply exactly "no change". Never narrate or roleplay here.'
     )

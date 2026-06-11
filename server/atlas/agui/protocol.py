@@ -33,6 +33,9 @@ except Exception:  # pragma: no cover - import guard for non-SDK environments
 
 logger = logging.getLogger("atlas.protocol")
 
+# Safety net: max wall-clock a single turn may run before we force-release it.
+_TURN_TIMEOUT_S = 240.0
+
 
 async def handle_ws(websocket: WebSocket) -> None:
     conn = Connection()
@@ -50,6 +53,11 @@ async def handle_ws(websocket: WebSocket) -> None:
     finally:
         drain.cancel()
         conn.pending.cancel_all()
+        # Cancel any in-flight turn for this connection so an orphaned turn can't keep
+        # holding the shared Copilot session after the client goes away.
+        for task in conn.turn_tasks:
+            if not task.done():
+                task.cancel()
         if runtime.conn is conn:
             runtime.conn = None
 
@@ -111,6 +119,40 @@ async def _on_hello(frame: dict, conn: Connection) -> None:
     conn.emit(events.messages_snapshot([]))
 
 
+async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) -> None:
+    """Out-of-character bookkeeping pass after an NPC reply (Phase 4 reveal write-back).
+
+    Runs in the same session, inside the turn lock, before ``run_finished``. We deliberately do NOT
+    forward its assistant text/reasoning to the client — only its tool side effects matter (the
+    ``apply_world_patch`` handler emits ``STATE_DELTA`` directly via the runtime). This is what makes
+    secret reveals and oaths land in the timeline reliably without polluting the NPC chat.
+    """
+    if runtime.session is None:
+        return
+    prompt = persona.scribe_prompt(npc, user_text, reply)
+    done = asyncio.Event()
+
+    def on_event(event) -> None:
+        t = getattr(event, "type", None)
+        if SessionEventType is not None and t in (
+            SessionEventType.SESSION_IDLE,
+            SessionEventType.SESSION_ERROR,
+        ):
+            done.set()
+        # All other events (assistant text/reasoning) are intentionally ignored — the scribe speaks
+        # only through state changes, which the tool handlers emit on their own.
+
+    unsubscribe = runtime.session.on(on_event)
+    try:
+        await runtime.session.send(prompt)
+        try:
+            await asyncio.wait_for(done.wait(), timeout=_TURN_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("scribe pass timed out for npc %s", npc.get("id"))
+    finally:
+        unsubscribe()
+
+
 async def _run_turn(text: str, conn: Connection) -> None:
     if runtime.session is None or not text.strip():
         return
@@ -130,6 +172,7 @@ async def _run_turn(text: str, conn: Connection) -> None:
 
         translator = Translator(conn.emit)
         idle = asyncio.Event()
+        reply_parts: list[str] = []
 
         def on_event(event) -> None:
             t = getattr(event, "type", None)
@@ -140,6 +183,15 @@ async def _run_turn(text: str, conn: Connection) -> None:
                 conn.emit(events.run_error(str(message)))
                 idle.set()
             else:
+                # Capture the in-character reply so the scribe pass can reason over it.
+                if (
+                    active_persona is not None
+                    and SessionEventType is not None
+                    and t == SessionEventType.ASSISTANT_MESSAGE_DELTA
+                ):
+                    delta = getattr(getattr(event, "data", None), "delta_content", "") or ""
+                    if delta:
+                        reply_parts.append(delta)
                 translator.handle(event)
 
         unsubscribe = runtime.session.on(on_event)
@@ -152,9 +204,24 @@ async def _run_turn(text: str, conn: Connection) -> None:
                 # Prepend a compact world digest so the agent stays consistent.
                 wrapped = wrap_turn_input(snapshot, text)
             await runtime.session.send(wrapped)
-            await idle.wait()
+            # Safety net: if the model never goes idle (stuck/looping), release the turn after a
+            # generous timeout rather than wedging the session forever.
+            try:
+                await asyncio.wait_for(idle.wait(), timeout=_TURN_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                conn.emit(events.run_error("The agent took too long and the turn was cancelled."))
         finally:
             unsubscribe()
+
+        # Two-phase NPC turn: the persona reply above is pure dialogue. Now run a separate, focused
+        # scribe pass that records any genuine reveal (timeline event / revealed secret) back to the
+        # world. Keeping bookkeeping out of the roleplay turn makes the write-back reliable. The
+        # scribe's text is suppressed — only its state deltas (emitted by the tool handlers) reach
+        # the client, landing before run_finished so the UI updates within this run.
+        if active_persona is not None:
+            reply_text = "".join(reply_parts).strip()
+            if reply_text:
+                await _scribe_pass(active_persona, text, reply_text, conn)
 
         conn.emit(events.run_finished(thread_id, run_id))
 
