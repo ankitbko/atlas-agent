@@ -25,6 +25,11 @@ export class AtlasClient {
   private statusListeners = new Set<StatusListener>();
   private closedByUser = false;
   private reconnectDelay = 1000;
+  // Reconnect/resume state (Phase 6.3): track the last applied seq + the canonical world id so a
+  // reconnect can replay buffered deltas (resumeFromSeq) instead of re-snapshotting every time.
+  private lastSeq: number | null = null;
+  private joinedWorldId: string | null = null;
+  private hasConnected = false;
 
   constructor(url: string, worldId: string) {
     this.url = url;
@@ -40,7 +45,12 @@ export class AtlasClient {
     ws.onopen = () => {
       this.setStatus("open");
       this.reconnectDelay = 1000;
-      this.send({ type: "hello", worldId: this.worldId });
+      // On a reconnect (we've synced before), ask the server to replay from our last seq. On the
+      // very first connect we have no state, so omit resumeFromSeq to get a full snapshot.
+      const hello: HelloFrame = { type: "hello", worldId: this.joinedWorldId ?? this.worldId };
+      if (this.hasConnected && this.lastSeq != null) hello.resumeFromSeq = this.lastSeq;
+      this.send(hello);
+      this.hasConnected = true;
     };
     ws.onmessage = (ev) => {
       let parsed: AgUiEvent;
@@ -49,6 +59,7 @@ export class AtlasClient {
       } catch {
         return;
       }
+      this.trackSync(parsed);
       this.listeners.forEach((l) => l(parsed));
     };
     ws.onclose = () => {
@@ -59,6 +70,24 @@ export class AtlasClient {
       }
     };
     ws.onerror = () => ws.close();
+  }
+
+  // Sniff state events to keep the resume cursor (last applied seq) and canonical world id current.
+  private trackSync(e: AgUiEvent) {
+    if (e.type === "STATE_SNAPSHOT") {
+      const s = e.snapshot?.meta?.lastPatchSeq;
+      if (typeof s === "number") this.lastSeq = s;
+    } else if (e.type === "STATE_DELTA") {
+      if (typeof e.seq === "number") this.lastSeq = e.seq;
+    } else if (e.type === "CUSTOM" && e.name === "world_joined" && e.value?.worldId) {
+      this.joinedWorldId = e.value.worldId;
+    }
+  }
+
+  // Force a fresh full snapshot (used by the hook when a resync worldHash mismatch is detected).
+  requestFullResync() {
+    this.lastSeq = null;
+    this.send({ type: "hello", worldId: this.joinedWorldId ?? this.worldId });
   }
 
   disconnect() {
@@ -94,6 +123,10 @@ export class AtlasClient {
 
   switchBranch(branchId: string) {
     this.send({ type: "switch_branch", branchId });
+  }
+
+  exportWorld(format: "markdown" | "json") {
+    this.send({ type: "export_world", format });
   }
 
   onEvent(l: Listener) {

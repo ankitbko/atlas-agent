@@ -91,11 +91,20 @@ async def ensure_session(world_id: str):
 
     provider, model = _byok_provider()
     if runtime.client is None:
-        
-        runtime.client = CopilotClient(
-            base_directory=_HERE.parent / ".copilot",
-            working_directory=os.environ.get("HOME", "/home"),
-        )
+        # The Copilot SDK session store: when running INSIDE a Foundry hosted agent
+        # (``FOUNDRY_HOSTING_ENVIRONMENT`` is set), the platform manages the base directory — do NOT
+        # override it (passing ``/app/.copilot`` breaks, since that subtree isn't provisioned). Only
+        # for LOCAL dev do we point it at the repo-local ``.copilot`` and pre-create the
+        # ``session-state`` subtree (the SDK's per-session ``mkdir`` is non-recursive).
+        client_kwargs = {"working_directory": os.environ.get("HOME", "/home")}
+        if not os.environ.get("FOUNDRY_HOSTING_ENVIRONMENT"):
+            base_directory = pathlib.Path(
+                os.environ.get("ATLAS_COPILOT_DIR") or (_HERE.parent / ".copilot")
+            )
+            (base_directory / "session-state").mkdir(parents=True, exist_ok=True)
+            client_kwargs["base_directory"] = base_directory
+
+        runtime.client = CopilotClient(**client_kwargs)
         await runtime.client.start()
 
     common = dict(

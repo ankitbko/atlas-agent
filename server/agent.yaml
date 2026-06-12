@@ -14,7 +14,7 @@ metadata:
         - Invocations Protocol
         - Generative UI
 protocols:
-    - protocol: invocations
+    - protocol: invocations_ws
       version: 1.0.0
 resources:
     cpu: "1"

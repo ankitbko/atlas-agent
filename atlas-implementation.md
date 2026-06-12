@@ -330,3 +330,73 @@ nothing user-facing until 0 proves the patch→`STATE_DELTA` loop.
   insertion order). Canon retains its full timeline. CAVEAT: only the timeline is rewound; non-
   timeline state (cities/factions/npcs) still reflects the present (true state-rewind would need
   event-sourcing). Test `tests/branch_divergence.py` extended (9 asserts incl. same-year case) PASS.
+- **Phase 5.1 Durable HITL — DONE & verified live (PASS):** approvals now survive a WS
+  disconnect/reconnect. The pending-approval future + open-card descriptor moved from the
+  Connection to `runtime` (`runtime.pending` / `runtime.pending_interrupt`); the turn streams via
+  `runtime.emit` so it follows the CURRENT socket after a reload; on disconnect WITH an approval
+  pending the turn is preserved (not orphan-cancelled); `hello` re-emits the card to the
+  reconnecting client; a new `resume{interrupts:[...]}` control frame (design §7) resolves the same
+  future alongside `tool_result`, and the handler emits `TOOL_CALL_RESULT` + an `approval_resolved`
+  custom so the card clears. Approval timeout 120s→600s; the turn-timeout net no longer fires while
+  an approval is pending. Test `tests/ws_phase5_hitl_durable.mjs` PASS: card shown to A → A drops →
+  B reconnects → card re-emitted → resume → turn resumed to RUN_FINISHED and the approved change
+  (raze Balehome) committed. Note: durable within the live process (covers reload/disconnect); a
+  full server-process restart mid-approval is NOT resumable (SDK turn can't be resurrected) — the
+  honest boundary, acceptable for single-player v1.
+- **PHASE 5 COMPLETE** (branching incl. true divergence + fork-from-event truncation; durable HITL).
+  Next: Phase 6 (export campaign book + cross-world memory + azd deploy + reconnect polish).
+- **Phase 6.1 Export — DONE & verified live (PASS):** `export.py` flattens the ACTIVE branch into
+  a Markdown campaign book (factions w/ wars+holds, cities, dramatis personae w/ goals, chronicle,
+  secrets marked revealed/hidden) or raw JSON; id→name resolution + object-safe `_txt`. Exposed as
+  the `export_world` model tool AND an instant control frame, delivered via an `export_ready` custom
+  event that the hook turns into a browser download (Blob). Header buttons: ⬇ Campaign Book / ⬇ JSON.
+  Exports reflect whichever branch is live (a what-if exports its alternate history). Test
+  `tests/ws_phase6_export.mjs` PASS (9.9KB md + 33.6KB valid json).
+- **Next:** 6.3 reconnect/resume polish · 6.2 cross-world memory · 6.4 deploy + README.
+- **Phase 6.3 Reconnect/resume polish — DONE & verified live (PASS):** client tracks last applied
+  seq + canonical worldId and sends `resumeFromSeq` on reconnect (omits on first connect) so blips
+  replay buffered deltas instead of re-snapshotting. Server `_on_hello` hardened + emits
+  `resync{mode,seq,worldHash}`; `deltas_since` now: seq==cur → [] (in-sync no-op even with empty
+  ring), seq>cur → None (client-ahead → snapshot), seq<cur → ring replay or None (gap → snapshot).
+  Client self-heals on worldHash mismatch by re-helloing for a full snapshot. Documented server-
+  restart flow: world.json + session-store.db restore state+memory from durable session disk; ring
+  is empty post-restart so current clients get a 0-delta replay, stale clients a snapshot; in-flight
+  turns / pending approvals (RAM) are the only casualties. Test `tests/ws_phase6_reconnect.mjs` PASS.
+- **Next:** 6.2 cross-world memory · 6.4 deploy + README. (6.1 export + 6.3 reconnect done.)
+
+## Foundry integration (connect web → deployed hosted agent)
+- **Replaces 6.2 (cross-world memory was dropped — we want strict world isolation).** Lets the web
+  app connect to a Foundry-DEPLOYED hosted agent (not just the local one), with a Settings page,
+  session list, new-session, and session reattach via `agent_session_id`.
+- **Server-side gateway in the web container** (`web/server.mjs`, a custom Next server): browser
+  can't use DefaultAzureCredential or set WS auth headers, so the gateway brokers it.
+  `GET /gateway/sessions` proxies Foundry list-sessions; `WS /gateway/ws` proxies the
+  browser↔Foundry `invocations_ws` relay, injecting `Authorization` (DefaultAzureCredential, scope
+  `https://ai.azure.com/.default`) + `Foundry-Features: HostedAgents=V1Preview`, and surfacing the
+  resolved `x-agent-session-id` (read from the WS upgrade response) as a `GATEWAY_SESSION` frame.
+  New session = connect with no `agent_session_id` (relay auto-creates); reattach = pass it.
+- **Frontend:** `lib/config.ts` (mode local|foundry, endpoint/project/agent/apiVersion/isolationKey/
+  sessionId; localStorage), `useAtlasConfig`, `SettingsPanel` (⚙), `SessionBar` (list/switch/＋new),
+  and `useAtlasWorld(config)` reworked to build the URL from config, key the connection on
+  base+session+nonce, handle `GATEWAY_SESSION/OPEN/ERROR`, and expose `switchSession`/`newSession`/
+  `agentSessionId`/`gatewayError`. Local mode (ws://localhost:8088) preserved as the default.
+- **Deploy:** `web/Dockerfile` (+ `.dockerignore`) for ACA; managed identity with RBAC to the
+  Foundry project supplies the token via DefaultAzureCredential. Endpoints/shapes pulled from the
+  Foundry OpenAPI (`/agents/endpoint/protocols/invocations_ws`, `/agents/{agent}/endpoint/sessions`
+  → `AgentSessionResource`). Deps added: `@azure/identity`, `ws`. `npm run dev`/`start` now run
+  `server.mjs`. Verified: `tsc` clean + `next build` succeeds. E2E vs a real Foundry agent is the
+  user's to run (needs az login / ACA MI + a deployed agent).
+- **Foundry connect — VERIFIED LIVE against deployed agent (atlas-agent @ hosted-agents-ncus).**
+  Debugged the 400s end-to-end with a real token (DefaultAzureCredential, scope https://ai.azure.com):
+  (1) WS path must be host-only + project in `project_name` QUERY + fixed path
+  `/api/projects/agents/endpoint/protocols/invocations_ws` (project-in-path → different 400);
+  (2) **api-version must be a supported value** — endpoint advertises `1.0,2025-05-15-preview,
+  2025-11-15-preview` (the sample's `v1` 400s); defaulted to `2025-11-15-preview`;
+  (3) **agent_session_id is REQUIRED on the WS** — omitting it → "Invalid websocket upgrade request".
+  Gateway now generates a client-side UUID for "new session" (Foundry adopts it; matches proxy.py)
+  and reports it via GATEWAY_SESSION; (4) **gateway must buffer client frames from t0** — the browser's
+  `hello` arrives during the token await; registering client.on('message') only after the await
+  dropped it → no snapshot. Fixed by attaching the client listener synchronously and flushing on
+  upstream open. E2E PASS: browser→/gateway/ws→Foundry → world_joined + STATE_SNAPSHOT + resync.
+  REST list-sessions path `{endpoint}/agents/{agent}/endpoint/sessions` confirmed 200. First connect
+  has a sandbox cold-start (tens of seconds) — proxy.py warms it; we just wait.

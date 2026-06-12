@@ -67,7 +67,11 @@ class SwitchBranchParams(BaseModel):
     branchId: str = Field(description="The branch id to make live ('main' for canon, or branch_*).")
 
 
-_APPROVAL_TIMEOUT_S = 120.0  # cap below the runtime tool-call ceiling (R7); see Phase-0 spike.
+class ExportWorldParams(BaseModel):
+    format: str = Field("markdown", description="Export format: 'markdown' (campaign book) or 'json'.")
+
+
+_APPROVAL_TIMEOUT_S = 600.0  # durable HITL: generous ceiling; see expiresAt + design R7.
 
 
 async def _apply_world_patch(params: ApplyWorldPatchParams, inv: ToolInvocation) -> str:
@@ -114,22 +118,43 @@ async def _play_event_animation(params: PlayEventAnimationParams, inv: ToolInvoc
 
 
 async def _request_world_approval(params: RequestApprovalParams, inv: ToolInvocation) -> str:
-    """Model-driven HITL: forward an approval card to the browser and AWAIT the user's decision."""
-    conn = runtime.conn
-    if conn is None:
-        return json.dumps({"approved": False, "error": "no client connected"})
+    """Model-driven HITL: forward an approval card to the browser and AWAIT the user's decision.
+
+    Durable across reconnect (Phase 5.1): the awaited future and the open-card descriptor live on
+    the runtime, so a page reload / WS drop does not lose a pending approval — the card is re-emitted
+    to the reconnecting client and resolved via either a ``tool_result`` or a ``resume`` frame.
+    """
+    import time as _time
     tcid = inv.tool_call_id or events.new_id("tc")
-    # Create the future BEFORE emitting, so a fast browser response can't be lost (no race).
-    conn.pending.create(tcid)
-    conn.emit(events.tool_call_start(tcid, "request_world_approval"))
-    conn.emit(events.tool_call_args(tcid, json.dumps({
+    expires_at = int((_time.time() + _APPROVAL_TIMEOUT_S) * 1000)
+    card = {
+        "toolCallId": tcid,
         "action": params.action,
         "summary": params.summary,
         "payload": params.payload,
         "editable": params.editable,
+        "expiresAt": expires_at,
+    }
+    # Create the future BEFORE emitting, so a fast browser response can't be lost (no race).
+    runtime.pending.create(tcid)
+    runtime.pending_interrupt = card
+    runtime.emit(events.tool_call_start(tcid, "request_world_approval"))
+    runtime.emit(events.tool_call_args(tcid, json.dumps({
+        "action": params.action,
+        "summary": params.summary,
+        "payload": params.payload,
+        "editable": params.editable,
+        "expiresAt": expires_at,
     })))
-    conn.emit(events.tool_call_end(tcid))
-    result = await conn.pending.wait(tcid, timeout=_APPROVAL_TIMEOUT_S)
+    runtime.emit(events.tool_call_end(tcid))
+    try:
+        result = await runtime.pending.wait(tcid, timeout=_APPROVAL_TIMEOUT_S)
+    finally:
+        runtime.pending_interrupt = None
+    # Surface the resolution as a TOOL_CALL_RESULT so any client (incl. one that reconnected) can
+    # clear the card via the standard AG-UI event, then dismiss the local card.
+    runtime.emit(events.tool_call_result(tcid, json.dumps(result if isinstance(result, dict) else {})))
+    runtime.emit(events.custom("approval_resolved", {"toolCallId": tcid}))
     # Normalize: a timeout/cancel resolves to not-approved.
     if not isinstance(result, dict):
         result = {"approved": False}
@@ -170,6 +195,19 @@ async def _switch_branch(params: SwitchBranchParams, inv: ToolInvocation) -> str
     result = await branch.switch_branch(params.branchId)
     if result.get("ok"):
         runtime.emit(events.custom("branch_changed", {"activeBranchId": params.branchId}))
+    return json.dumps(result)
+
+
+async def _export_world(params: ExportWorldParams, inv: ToolInvocation) -> str:
+    from . import export as export_mod
+    result = export_mod.export_world(params.format or "markdown")
+    if result.get("ok"):
+        runtime.emit(events.custom("export_ready", {
+            "format": result["format"], "filename": result["filename"], "content": result["content"],
+        }))
+        # Don't echo the (potentially large) content back to the model — just confirm.
+        return json.dumps({"ok": True, "format": result["format"], "filename": result["filename"],
+                           "bytes": len(result["content"])})
     return json.dumps(result)
 
 
@@ -268,6 +306,18 @@ def build_tools() -> list[Tool]:
             ),
             handler=_switch_branch,
             params_type=SwitchBranchParams,
+            skip_permission=True,
+        ),
+        define_tool(
+            "export_world",
+            description=(
+                "Export the current world (active branch) as a shareable artifact — a Markdown "
+                "campaign book ('markdown', default) or the raw 'json' snapshot. The file is "
+                "delivered to the user's browser for download. Use when the user asks to export, "
+                "save, or download their world / campaign."
+            ),
+            handler=_export_world,
+            params_type=ExportWorldParams,
             skip_permission=True,
         ),
     ]

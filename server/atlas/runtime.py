@@ -55,6 +55,11 @@ class AtlasRuntime:
         self.conn: Connection | None = None
         # Active NPC persona (dict from world_store) or None when speaking as the narrator.
         self.persona: dict[str, Any] | None = None
+        # Durable HITL (Phase 5.1): the pending-approval futures live on the runtime (not the
+        # connection) so an in-flight approval survives a WS disconnect/reconnect. ``pending_interrupt``
+        # is the descriptor of the currently-open approval card, re-emitted to a reconnecting client.
+        self.pending = PendingRegistry()
+        self.pending_interrupt: dict[str, Any] | None = None
 
     def emit(self, event: dict) -> None:
         """Enqueue an AG-UI event on the current connection (no-op if none)."""

@@ -8,7 +8,8 @@
 
 import { applyPatch, type Operation } from "fast-json-patch";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AtlasClient, ConnectionStatus, defaultWsUrl } from "./aguiWsClient";
+import { AtlasClient, ConnectionStatus } from "./aguiWsClient";
+import { AtlasConfig, foundryReady, saveConfig, wsUrlFor } from "./config";
 import type { Activity } from "@/components/ActivityStrip";
 
 export type World = Record<string, any>;
@@ -49,7 +50,7 @@ export interface NpcDialogue {
   npcName: string;
 }
 
-export function useAtlasWorld() {
+export function useAtlasWorld(config: AtlasConfig) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [running, setRunning] = useState(false);
   const [pending, setPending] = useState(false); // set on send, cleared when the run ends
@@ -57,13 +58,19 @@ export function useAtlasWorld() {
   const [narration, setNarration] = useState("");
   const [reasoning, setReasoning] = useState("");
   const [activities, setActivities] = useState<Activity[]>([]);
-  const [worldId, setWorldId] = useState("");
   const [joinedWorldId, setJoinedWorldId] = useState("");
   const [uiCommands, setUiCommands] = useState<UiCommand[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [npcDialogue, setNpcDialogue] = useState<NpcDialogue | null>(null);
   const [npcMessages, setNpcMessages] = useState<NpcMessage[]>([]);
   const [npcStreaming, setNpcStreaming] = useState(""); // current in-flight NPC reply (for display)
+  // Foundry session state: the resolved agent_session_id + any gateway error.
+  const [agentSessionId, setAgentSessionId] = useState<string>(config.sessionId || "");
+  const [gatewayError, setGatewayError] = useState<string | null>(null);
+  // Session targeting: which session to connect to ("" = let the service create one) + a nonce so
+  // an explicit "New Session" reconnects even when the requested id is unchanged.
+  const [sessionId, setSessionId] = useState<string>(config.sessionId || "");
+  const [nonce, setNonce] = useState(0);
   const clientRef = useRef<AtlasClient | null>(null);
   // accumulate streaming tool-call args by toolCallId until TOOL_CALL_END
   const toolCallsRef = useRef<Record<string, { name: string; args: string }>>({});
@@ -73,18 +80,66 @@ export function useAtlasWorld() {
   // (avoids appending inside a setState updater, which StrictMode double-invokes).
   const npcStreamRef = useRef("");
 
-  // Resolve the world id on the client only (localStorage/random) to avoid SSR mismatch.
+  // A stable local worldId for the local-agent mode (foundry mode uses the agent_session_id).
+  // Resolve it AFTER mount (in an effect) — reading localStorage during render would make the
+  // client's first paint differ from the server's (hydration mismatch).
+  const [localWorldId, setLocalWorldId] = useState("");
   useEffect(() => {
-    setWorldId(getOrCreateWorldId());
+    setLocalWorldId(getOrCreateWorldId());
   }, []);
 
+  // Identity of the connection target, excluding the session — when this changes (e.g. the user
+  // edits Settings or flips mode) we reset session targeting.
+  const baseKey =
+    config.mode === "foundry"
+      ? `foundry|${config.endpoint}|${config.agent}|${config.apiVersion}|${config.isolationKey || ""}`
+      : "local";
+  const prevBaseKey = useRef(baseKey);
   useEffect(() => {
-    if (!worldId) return;
-    const client = new AtlasClient(defaultWsUrl(), worldId);
+    if (prevBaseKey.current !== baseKey) {
+      prevBaseKey.current = baseKey;
+      setSessionId(config.sessionId || "");
+      setAgentSessionId(config.sessionId || "");
+      setNonce(0);
+    }
+  }, [baseKey, config.sessionId]);
+
+  // Local mode also keys on localWorldId so we (re)connect once it resolves post-mount.
+  const connKey = `${baseKey}|s=${sessionId}|n=${nonce}|w=${config.mode === "foundry" ? "" : localWorldId}`;
+
+  useEffect(() => {
+    const isFoundry = config.mode === "foundry";
+    // In foundry mode, don't try to connect until the config is complete.
+    if (isFoundry && !foundryReady(config)) {
+      setStatus("closed");
+      return;
+    }
+    // In local mode, wait for the client-resolved worldId.
+    if (!isFoundry && !localWorldId) {
+      return;
+    }
+    const url = wsUrlFor({ ...config, sessionId });
+    const worldId = isFoundry ? sessionId || "atlas-world" : localWorldId || "atlas-world";
+    const client = new AtlasClient(url, worldId);
     clientRef.current = client;
+    setGatewayError(null);
     const offStatus = client.onStatus(setStatus);
     const offEvent = client.onEvent((ev) => {
       switch (ev.type) {
+        case "GATEWAY_SESSION": {
+          // The gateway resolved the Foundry session id (esp. for a freshly-created session).
+          const id = ev.agentSessionId;
+          if (id) {
+            setAgentSessionId(id);
+            saveConfig({ ...config, sessionId: id }); // persist so a reload reattaches
+          }
+          break;
+        }
+        case "GATEWAY_OPEN":
+          break;
+        case "GATEWAY_ERROR":
+          setGatewayError(ev.message || "gateway error");
+          break;
         case "STATE_SNAPSHOT":
           setWorld(ev.snapshot ?? {});
           break;
@@ -101,6 +156,37 @@ export function useAtlasWorld() {
             npcRunRef.current = ev.value.runId ?? "";
             npcStreamRef.current = "";
             setNpcStreaming("");
+          } else if (ev.name === "approval_resolved") {
+            // The pending approval was resolved (possibly from another tab/channel) — clear the card.
+            const tcid = ev.value?.toolCallId;
+            setPendingApproval((cur) => (cur && (!tcid || cur.toolCallId === tcid) ? null : cur));
+          } else if (ev.name === "resync") {
+            // After a reconnect replay, verify we converged to the server's authoritative hash.
+            // On mismatch, force a full snapshot (self-healing, Phase 6.3).
+            const serverHash = ev.value?.worldHash;
+            setWorld((prev) => {
+              const localHash = prev?.meta?.worldHash;
+              if (ev.value?.mode === "replay" && serverHash && localHash && serverHash !== localHash) {
+                clientRef.current?.requestFullResync();
+              }
+              return prev;
+            });
+          } else if (ev.name === "export_ready" && ev.value?.content != null) {
+            // Trigger a browser download of the exported campaign book / JSON.
+            try {
+              const mime = ev.value.format === "json" ? "application/json" : "text/markdown";
+              const blob = new Blob([ev.value.content], { type: `${mime};charset=utf-8` });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = ev.value.filename || (ev.value.format === "json" ? "atlas-world.json" : "atlas-campaign.md");
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } catch {
+              /* ignore download failures */
+            }
           }
           break;
         case "STATE_DELTA":
@@ -206,7 +292,22 @@ export function useAtlasWorld() {
       offEvent();
       client.disconnect();
     };
-  }, [worldId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connKey]);
+
+  // ── Foundry session management ──────────────────────────────────────────────
+  const switchSession = useCallback((id: string) => {
+    setAgentSessionId(id);
+    setSessionId(id);
+    setNonce((n) => n + 1); // force reconnect even if id is unchanged
+  }, []);
+
+  const newSession = useCallback(() => {
+    setAgentSessionId("");
+    setSessionId(""); // empty → the service auto-creates a fresh session
+    setNonce((n) => n + 1);
+    saveConfig({ ...config, sessionId: "" });
+  }, [config]);
 
   const sendInput = useCallback((text: string) => {
     setPending(true); // optimistic: show busy immediately, before the server's RUN_STARTED
@@ -259,8 +360,12 @@ export function useAtlasWorld() {
     clientRef.current?.switchBranch(branchId);
   }, []);
 
+  const exportWorld = useCallback((format: "markdown" | "json") => {
+    clientRef.current?.exportWorld(format);
+  }, []);
+
   return {
-    worldId: joinedWorldId || worldId,
+    worldId: joinedWorldId || (config.mode === "foundry" ? agentSessionId : localWorldId),
     status,
     running,
     busy: pending || running,
@@ -280,6 +385,12 @@ export function useAtlasWorld() {
     sendNpcMessage,
     forkTimeline,
     switchBranch,
+    exportWorld,
     sendInput,
+    // Foundry connection/session
+    agentSessionId,
+    gatewayError,
+    switchSession,
+    newSession,
   };
 }

@@ -104,7 +104,17 @@ class WorldStore:
         return {b.get("id") for b in self._world.get("branches", []) or [] if b.get("id")}
 
     def deltas_since(self, seq: int) -> list[tuple[int, list[dict]]] | None:
-        """Return buffered deltas with ``s > seq`` in order, or None if ``seq`` is too old."""
+        """Buffered deltas with ``s > seq`` in order, or None if a full snapshot is needed.
+
+        - ``seq == cur``: client already in sync → ``[]`` (no replay needed), even with an empty ring.
+        - ``seq > cur``: client is somehow ahead → None (caller sends a snapshot to re-baseline).
+        - ``seq < cur``: replay from the ring, or None if the gap predates the ring (gap → snapshot).
+        """
+        cur = self.seq
+        if seq == cur:
+            return []
+        if seq > cur:
+            return None
         if not self._ring or self._ring[0][0] > seq + 1:
             return None
         return [(s, ops) for (s, ops) in self._ring if s > seq]

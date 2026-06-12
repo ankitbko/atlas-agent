@@ -20,7 +20,7 @@ template:
       loop and an in-process AG-UI bridge (over the invocations WebSocket transport) to co-create
       a living fictional world with a browser client. World state is durable per session.
   protocols:
-      - protocol: invocations
+      - protocol: invocations_ws
         version: 1.0.0
   resources:
       cpu: "1"

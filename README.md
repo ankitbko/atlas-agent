@@ -41,12 +41,35 @@ Managed Identity (`AZURE_CLIENT_ID`).
 ```bash
 cd web
 npm install
-# point the client at the server's WebSocket (default: ws://localhost:8088/invocations_ws)
-export NEXT_PUBLIC_ATLAS_WS=ws://localhost:8088/invocations_ws
-npm run dev            # http://localhost:3000
+npm run dev            # custom Next server + Foundry gateway → http://localhost:3000
 ```
 
 Type a premise and watch the live world JSON update as the agent commits patches.
+
+## Connecting to a Foundry-hosted agent
+
+By default the web app talks to the **local** agent (`ws://localhost:8088`). To connect to an
+agent **deployed on Foundry**, open **⚙ Settings** in the UI and switch to *Foundry hosted agent*:
+
+- **Project endpoint** — `https://{acct}.services.ai.azure.com/api/projects/{project}`
+- **Project name**, **Agent name**, **API version** (e.g. `2025-05-15-preview`)
+- optional **user isolation key** (`x-ms-user-isolation-key`) to scope sessions per end user
+
+The browser never holds credentials. The Next.js **custom server (`server.mjs`) embeds a gateway**
+that authenticates with `DefaultAzureCredential` and brokers the connection:
+
+- `GET /gateway/sessions` → proxies Foundry *list sessions*
+- `WS /gateway/ws` → proxies the browser ↔ Foundry `invocations_ws` relay, injecting the
+  `Authorization` + `Foundry-Features` headers and surfacing the resolved `x-agent-session-id`
+
+**Sessions:** the **Session** bar lists the agent's sessions; pick one to reattach (via
+`agent_session_id`), or **＋ New** to start a fresh one (the service auto-creates it and returns the
+new id). Each session is an isolated world — **state never crosses sessions** (world isolation by
+design).
+
+**Deploy the web app (ACA):** build the container (`web/Dockerfile`) and run it on Azure Container
+Apps with a **managed identity** that has RBAC to call the Foundry project; `DefaultAzureCredential`
+picks it up automatically. Locally, `az login` provides the token.
 
 ## Test
 ```bash

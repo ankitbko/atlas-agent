@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { useAtlasWorld } from "@/lib/useAtlasWorld";
+import { useAtlasConfig } from "@/lib/useAtlasConfig";
 import ActivityStrip from "@/components/ActivityStrip";
 import FactionCard from "@/components/FactionCard";
 import Timeline from "@/components/Timeline";
@@ -11,6 +12,8 @@ import CityDossier from "@/components/CityDossier";
 import ApprovalCard from "@/components/ApprovalCard";
 import NpcChat from "@/components/NpcChat";
 import Markdown from "@/components/Markdown";
+import SettingsPanel from "@/components/SettingsPanel";
+import SessionBar from "@/components/SessionBar";
 import { assetForOwner, cityById, toText, visibleTimeline, activeBranchId as activeBranchOf, type City } from "@/lib/worldTypes";
 import { factionColor, citiesOfFaction } from "@/lib/factionColors";
 
@@ -31,6 +34,17 @@ const sectionTitle: React.CSSProperties = {
   margin: "0 0 8px",
 };
 
+const exportBtn: React.CSSProperties = {
+  fontSize: 12,
+  fontWeight: 600,
+  padding: "4px 10px",
+  borderRadius: 999,
+  border: "1px solid #e2e8f0",
+  background: "#fff",
+  color: "#0f172a",
+  cursor: "pointer",
+};
+
 function Spinner({ dark = false }: { dark?: boolean }) {
   return (
     <span
@@ -48,6 +62,7 @@ function Spinner({ dark = false }: { dark?: boolean }) {
 }
 
 export default function Page() {
+  const { config, setConfig } = useAtlasConfig();
   const {
     worldId,
     status,
@@ -69,9 +84,15 @@ export default function Page() {
     sendNpcMessage,
     forkTimeline,
     switchBranch,
+    exportWorld,
     sendInput,
-  } = useAtlasWorld();
+    agentSessionId,
+    gatewayError,
+    switchSession,
+    newSession,
+  } = useAtlasWorld(config);
   const [text, setText] = useState("");
+  const [showSettings, setShowSettings] = useState(false);
   const [selectedCityId, setSelectedCityId] = useState<string | null>(null);
   const [dragFactionId, setDragFactionId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -173,8 +194,48 @@ export default function Page() {
           {status}
           {busy ? " · thinking…" : ""}
         </span>
-        <code style={{ marginLeft: "auto", fontSize: 12, color: "#64748b" }}>{worldId}</code>
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
+          {world && (
+            <>
+              <button
+                onClick={() => exportWorld("markdown")}
+                title="Download a Markdown campaign book of the current world/branch"
+                style={exportBtn}
+              >
+                ⬇ Campaign Book
+              </button>
+              <button
+                onClick={() => exportWorld("json")}
+                title="Download the raw world JSON (active branch)"
+                style={{ ...exportBtn, color: "#64748b" }}
+              >
+                ⬇ JSON
+              </button>
+            </>
+          )}
+          <button onClick={() => setShowSettings(true)} title="Connection settings" style={{ ...exportBtn, color: "#64748b" }}>
+            ⚙ Settings
+          </button>
+          <code style={{ fontSize: 12, color: "#64748b" }}>{worldId || (config.mode === "foundry" ? "(no session)" : "")}</code>
+        </div>
       </header>
+
+      {/* Foundry mode: session switcher + gateway error banner */}
+      {config.mode === "foundry" && (
+        <div style={{ marginBottom: 10 }}>
+          <SessionBar config={config} activeSessionId={agentSessionId} onSwitch={switchSession} onNew={newSession} />
+        </div>
+      )}
+      {gatewayError && (
+        <div style={{ marginBottom: 10, padding: "8px 12px", borderRadius: 8, background: "#fef2f2", border: "1px solid #fecaca", color: "#b91c1c", fontSize: 13 }}>
+          ⚠ Gateway: {gatewayError}
+        </div>
+      )}
+      {config.mode === "foundry" && status !== "open" && !gatewayError && (
+        <div style={{ marginBottom: 10, fontSize: 12, color: "#94a3b8" }}>
+          Connecting to Foundry agent <code>{config.agent || "—"}</code>…
+        </div>
+      )}
 
       <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
         <input
@@ -463,6 +524,14 @@ export default function Page() {
       )}
 
       {pendingApproval && <ApprovalCard approval={pendingApproval} onResolve={resolveApproval} />}
+
+      {showSettings && (
+        <SettingsPanel
+          config={config}
+          onSave={(c) => setConfig(c)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
 
       {toast && (
         <div

@@ -24,6 +24,7 @@ from ..commit import commit_world_patch
 from ..digest import wrap_turn_input
 from .. import persona
 from .. import branch
+from .. import export
 from ..runtime import Connection, runtime, trace
 from ..session import ensure_session
 from ..world_store import WorldStore
@@ -54,12 +55,15 @@ async def handle_ws(websocket: WebSocket) -> None:
         pass
     finally:
         drain.cancel()
-        conn.pending.cancel_all()
-        # Cancel any in-flight turn for this connection so an orphaned turn can't keep
-        # holding the shared Copilot session after the client goes away.
-        for task in conn.turn_tasks:
-            if not task.done():
-                task.cancel()
+        # If a HITL approval is pending, the in-flight turn is legitimately blocked on the user, not
+        # orphaned — keep the turn + pending futures alive so a reconnecting client can resolve it
+        # (durable approval, Phase 5.1). Otherwise cancel to avoid wedging the shared session.
+        if runtime.pending_interrupt is None:
+            runtime.pending.cancel_all()
+            conn.pending.cancel_all()
+            for task in conn.turn_tasks:
+                if not task.done():
+                    task.cancel()
         if runtime.conn is conn:
             runtime.conn = None
 
@@ -80,7 +84,7 @@ async def _dispatch(frame: dict, conn: Connection) -> None:
         # only one turn runs at a time (single-player).
         conn.turn_tasks.append(asyncio.create_task(_run_turn(frame.get("text", ""), conn)))
     elif kind == "tool_result":
-        conn.pending.resolve(frame.get("toolCallId", ""), frame.get("result"))
+        runtime.pending.resolve(frame.get("toolCallId", ""), frame.get("result"))
     elif kind == "begin_npc_dialogue":
         npc = persona.begin(frame.get("npcId", ""))
         conn.emit(events.custom("npc_dialogue", {
@@ -103,8 +107,22 @@ async def _dispatch(frame: dict, conn: Connection) -> None:
         result = await branch.switch_branch(frame.get("branchId", ""))
         if result.get("ok"):
             conn.emit(events.custom("branch_changed", {"activeBranchId": frame.get("branchId")}))
+    elif kind == "export_world":
+        # Instant export (no model turn): build the artifact and hand it to the browser to download.
+        result = export.export_world(frame.get("format", "markdown"))
+        if result.get("ok"):
+            conn.emit(events.custom("export_ready", {
+                "format": result["format"], "filename": result["filename"], "content": result["content"],
+            }))
     elif kind == "resume":
-        logger.info("resume frame received (Phase 5 not yet implemented)")
+        # Terminal-interrupt resolution (design §7): an alternate, durable channel to ``tool_result``.
+        # Resolves the same awaited approval future by its interrupt/toolCall id. Survives a full
+        # client reload because the future + card descriptor live on the runtime, not the connection.
+        for it in frame.get("interrupts", []) or []:
+            iid = it.get("interruptId") or it.get("toolCallId") or ""
+            payload = it.get("payload", it)
+            resolved = runtime.pending.resolve(iid, payload)
+            trace(f"resume interrupt={iid} resolved={resolved}")
     else:
         logger.warning("unknown frame type: %s", kind)
 
@@ -121,16 +139,45 @@ async def _on_hello(frame: dict, conn: Connection) -> None:
     resume_from = frame.get("resumeFromSeq")
     async with store.store_lock:
         snapshot = store.snapshot()
-        buffered = store.deltas_since(resume_from) if resume_from is not None else None
+        cur_seq = store.seq
+        cur_hash = store.world_hash
+        # Replay buffered deltas only when the client is BEHIND and the gap is covered by the ring.
+        # A client that is somehow ahead (resume_from > cur_seq) or whose gap predates the ring gets
+        # a full snapshot instead (gap → snapshot). Equal seq → empty replay (already in sync).
+        buffered = None
+        if resume_from is not None and resume_from <= cur_seq:
+            buffered = store.deltas_since(resume_from)  # None when the gap is too old
 
     # Tell the client which world id it actually joined (may differ from its requested id).
     conn.emit(events.custom("world_joined", {"worldId": canonical_id}))
     if buffered is not None:
         for s, ops in buffered:
             conn.emit(events.state_delta(ops, seq=s))
+        mode = "replay"
     else:
         conn.emit(events.state_snapshot(snapshot))
+        mode = "snapshot"
     conn.emit(events.messages_snapshot([]))
+    # Resync marker: lets the client verify it converged to the authoritative seq/hash after a
+    # delta replay; on mismatch it re-hellos without resumeFromSeq to force a full snapshot.
+    conn.emit(events.custom("resync", {"mode": mode, "seq": cur_seq, "worldHash": cur_hash}))
+    trace(f"hello worldId={canonical_id} resumeFrom={resume_from} -> {mode} (seq={cur_seq})")
+
+    # If an approval was left pending when the previous socket dropped, re-surface the card so the
+    # reconnecting client can resolve it (durable HITL, Phase 5.1). The awaited turn is still alive.
+    card = runtime.pending_interrupt
+    if card is not None:
+        tcid = card.get("toolCallId", "")
+        conn.emit(events.tool_call_start(tcid, "request_world_approval"))
+        conn.emit(events.tool_call_args(tcid, json.dumps({
+            "action": card.get("action"),
+            "summary": card.get("summary"),
+            "payload": card.get("payload", {}),
+            "editable": card.get("editable", True),
+            "expiresAt": card.get("expiresAt"),
+        })))
+        conn.emit(events.tool_call_end(tcid))
+        trace(f"hello re-emitted pending approval card tcid={tcid}")
 
 
 async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) -> None:
@@ -183,7 +230,7 @@ async def _scribe_pass(npc: dict, user_text: str, reply: str, conn: Connection) 
     ops = persona.build_reveal_ops(npc, parsed)
     if ops:
         trace(f"scribe_pass applying ops={ops}")
-        receipt = await commit_world_patch(runtime.store, ops, conn.emit)
+        receipt = await commit_world_patch(runtime.store, ops, runtime.emit)
         trace(f"scribe_pass commit receipt={receipt}")
     else:
         trace("scribe_pass no-op (nothing to record)")
@@ -198,15 +245,17 @@ async def _run_turn(text: str, conn: Connection) -> None:
         run_id = events.new_id("run")
         thread_id = runtime.world_id or "world"
         active_persona = runtime.persona
-        # Tell the client whether this run is the NPC speaking, so it can route the response.
-        conn.emit(events.run_started(thread_id, run_id))
+        # Emit via runtime.emit (not the captured conn) so output follows the CURRENT connection —
+        # if the client reloads/reconnects mid-turn (e.g. while a HITL approval is pending), the
+        # rest of the turn streams to the new socket instead of a dead one.
+        runtime.emit(events.run_started(thread_id, run_id))
         if active_persona is not None:
-            conn.emit(events.custom("run_kind", {
+            runtime.emit(events.custom("run_kind", {
                 "runId": run_id, "kind": "npc",
                 "npcId": active_persona.get("id"), "npcName": active_persona.get("name"),
             }))
 
-        translator = Translator(conn.emit)
+        translator = Translator(runtime.emit)
         idle = asyncio.Event()
         reply_parts: list[str] = []
 
@@ -216,7 +265,7 @@ async def _run_turn(text: str, conn: Connection) -> None:
                 idle.set()
             elif SessionEventType is not None and t == SessionEventType.SESSION_ERROR:
                 message = getattr(getattr(event, "data", None), "message", "session error")
-                conn.emit(events.run_error(str(message)))
+                runtime.emit(events.run_error(str(message)))
                 idle.set()
             else:
                 # Capture the in-character reply so the scribe pass can reason over it.
@@ -241,11 +290,16 @@ async def _run_turn(text: str, conn: Connection) -> None:
                 wrapped = wrap_turn_input(snapshot, text)
             await runtime.session.send(wrapped)
             # Safety net: if the model never goes idle (stuck/looping), release the turn after a
-            # generous timeout rather than wedging the session forever.
-            try:
-                await asyncio.wait_for(idle.wait(), timeout=_TURN_TIMEOUT_S)
-            except asyncio.TimeoutError:
-                conn.emit(events.run_error("The agent took too long and the turn was cancelled."))
+            # generous timeout — BUT never while a HITL approval is legitimately pending (the tool
+            # is blocked on the user, not stuck), so keep holding the turn in that case.
+            while not idle.is_set():
+                try:
+                    await asyncio.wait_for(idle.wait(), timeout=_TURN_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    if runtime.pending_interrupt is not None:
+                        continue
+                    runtime.emit(events.run_error("The agent took too long and the turn was cancelled."))
+                    break
         finally:
             unsubscribe()
 
@@ -260,8 +314,8 @@ async def _run_turn(text: str, conn: Connection) -> None:
             if reply_text:
                 await _scribe_pass(active_persona, text, reply_text, conn)
 
-        conn.emit(events.run_finished(thread_id, run_id))
+        runtime.emit(events.run_finished(thread_id, run_id))
 
     # After the turn (lock released), auto-render sigils for any new factions.
     if runtime.store is not None:
-        await maybe_render_sigils(runtime.store, conn.emit)
+        await maybe_render_sigils(runtime.store, runtime.emit)
